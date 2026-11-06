@@ -331,8 +331,18 @@ if [ -z "$START_DIR" ]; then
 fi
 
 # Arka plan korkutd sunucusu çalışmıyorsa sessizce başlat
+mkdir -p "$HOME/.korkut/run"
+chmod 700 "$HOME/.korkut/run" 2>/dev/null
 if [ ! -S "$HOME/.korkut/run/korkut.sock" ]; then
     nohup "$KORKUT_BIN" serve >/dev/null 2>&1 &
+fi
+
+# Yerel Ollama kuruluysa ve 11434 portu kapalıysa Metal FlashAttention ile anında ısıt
+if command -v ollama >/dev/null 2>&1; then
+    if ! /usr/bin/nc -z 127.0.0.1 11434 >/dev/null 2>&1; then
+        OLLAMA_HOST="127.0.0.1:11434" OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE="q8_0" \
+            nohup ollama serve >>"$HOME/.korkut/run/ollama.log" 2>&1 &
+    fi
 fi
 
 if [ -d "/Applications/Ghostty.app" ] || [ -d "$HOME/Applications/Ghostty.app" ]; then

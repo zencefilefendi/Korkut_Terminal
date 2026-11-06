@@ -9,6 +9,7 @@ pub mod graphics;
 pub mod indexer;
 pub mod markdown;
 pub mod memory;
+pub mod ollama_setup;
 pub mod providers;
 pub mod pty_pane;
 pub mod router;

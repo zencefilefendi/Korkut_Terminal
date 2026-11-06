@@ -59,6 +59,7 @@ korkut
 * **`Ctrl+F`**: Son hatalı kabuk komutunu (`exit != 0`) tek tuşla yapay zekaya çözdür
 
 ### İlk Kurulum ve Sık Kullanılan Slash (`/`) Komutları
+* `/ollama setup` *(veya otomatik başlangıç)* — Ollama yoksa Homebrew ile kurar, `ollama serve` sunucusunu Apple Silicon Metal (`FlashAttention + Q8 KV`) optimizasyonuyla başlatır ve RAM/boş diskinize en uygun kodlama modelini (`qwen2.5-coder:7b` vb.) indirir
 * `/key openrouter sk-or-...` *(veya `anthropic`, `openai`, `gemini`)* — API anahtarınızı `0600` izinle `~/.korkut/config.toml` içine kaydeder
 * `/provider ollama` — %100 ücretsiz ve çevrimdışı yerel modellere geçer
 * `/spawn pty` / `/spawn agent guvenlik` — Yan sütunda yeni PTY veya uzman ajan açar
@@ -76,6 +77,8 @@ korkut desktop install        # Masaüstü ve ~/Applications altına Korkut Term
 korkut desktop dock           # Spotlight'a kaydet ve macOS Dock'a kalıcı sabitle ("Dock'ta Tut")
 korkut desktop launch         # Yeni bir yerel macOS penceresinde Korkut'u aç
 korkut desktop status         # Masaüstü, Spotlight ve Dock durumunu göster
+korkut ollama setup           # Ollama + arka plan sunucusu + donanıma uygun modeli otomatik kur
+korkut ollama status          # Apple Silicon RAM/Disk analizi ve yerel Ollama durumunu göster
 korkut serve                  # korkutd arka plan sunucusunu 0600 Unix soketinde başlat
 korkut status                 # korkutd sunucusu ve son oturumların durumunu sorgula
 korkut doctor                 # Seatbelt, APFS CoW, Şema Diyeti, FTS5, Ollama ve API denetimi

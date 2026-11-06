@@ -55,11 +55,12 @@ impl Default for KorkutConfig {
                 "gpt-4.1-mini".to_string(),
             )
         } else {
-            (
-                ProviderKind::Ollama,
-                "qwen2.5-coder:14b".to_string(),
-                "qwen2.5-coder:7b".to_string(),
+            let opt = crate::ollama_setup::recommend_ollama_model(
+                &crate::ollama_setup::HardwareSpec::detect(),
             )
+            .model
+            .to_string();
+            (ProviderKind::Ollama, opt.clone(), opt)
         };
 
         Self {

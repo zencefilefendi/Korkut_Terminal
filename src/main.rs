@@ -10,6 +10,7 @@ use korkut::desktop::{
 use korkut::graphics::detect_graphics_protocol;
 use korkut::indexer::build_repo_map;
 use korkut::memory::MemoryStore;
+use korkut::ollama_setup::{bootstrap_ollama_ready, ollama_status_report};
 use korkut::providers::ProviderClient;
 use korkut::sandbox::{classify_command_risk, is_seatbelt_available, scrub_env_vars};
 use korkut::schema_diet::select_tools_for_turn;
@@ -100,6 +101,21 @@ enum Commands {
         #[command(subcommand)]
         action: Option<DesktopAction>,
     },
+    /// Yerel Ollama kurulumunu, arka plan sunucusunu ve donanıma uygun modeli otomatik hazırla
+    Ollama {
+        #[command(subcommand)]
+        action: Option<OllamaAction>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum OllamaAction {
+    /// Ollama'yı kur (yoksa), `ollama serve` başlat ve donanıma en uygun kodlama modelini indir
+    Setup,
+    /// İşlemci/RAM/Disk analizi ve yerel Ollama durumunu göster
+    Status,
+    /// Belirtilen Ollama modelini indir ve varsayılan yap
+    Pull { model: String },
 }
 
 #[derive(Subcommand, Debug, Clone, Copy)]
@@ -154,6 +170,12 @@ async fn main() -> Result<()> {
     match cli.command {
         None => run_interactive_tui(initial_cwd, config, cli.resume_snapshot).await,
         Some(Commands::Ask { prompt, role }) => {
+            if config.active_provider == ProviderKind::Ollama {
+                if let Ok(boot) = bootstrap_ollama_ready(&config, false, None, None).await {
+                    config.frontier_model = boot.active_model.clone();
+                    config.fast_model = boot.active_model;
+                }
+            }
             let agent_role = AgentRole::from_slug(&role).unwrap_or(AgentRole::Architect);
             let client = ProviderClient::new();
             let memory = MemoryStore::open_default().ok();
@@ -439,6 +461,58 @@ async fn main() -> Result<()> {
                 }
                 DesktopAction::Status => {
                     println!("{}", desktop_status_report());
+                    Ok(())
+                }
+            }
+        }
+        Some(Commands::Ollama { action }) => {
+            let act = action.unwrap_or(OllamaAction::Setup);
+            match act {
+                OllamaAction::Status => {
+                    println!("{}", ollama_status_report(&config).await);
+                    Ok(())
+                }
+                OllamaAction::Setup => {
+                    let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
+                    let printer = tokio::spawn(async move {
+                        while let Some(ev) = rx.recv().await {
+                            if let UiEvent::SystemNotice(line) = ev {
+                                println!("{line}");
+                            }
+                        }
+                    });
+                    let out = bootstrap_ollama_ready(&config, true, None, Some(tx)).await?;
+                    let _ = printer.await;
+                    config.active_provider = ProviderKind::Ollama;
+                    config.frontier_model = out.active_model.clone();
+                    config.fast_model = out.active_model.clone();
+                    let _ = config.save();
+                    println!(
+                        "🦙 Hazır! Aktif Sağlayıcı: ollama | Seçilen Model: {} ({} · {:.0} GB RAM · {:.1} GB boş disk)",
+                        out.active_model,
+                        out.hardware.cpu_brand,
+                        out.hardware.total_ram_gib,
+                        out.hardware.free_disk_gib
+                    );
+                    Ok(())
+                }
+                OllamaAction::Pull { model } => {
+                    let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
+                    let printer = tokio::spawn(async move {
+                        while let Some(ev) = rx.recv().await {
+                            if let UiEvent::SystemNotice(line) = ev {
+                                println!("{line}");
+                            }
+                        }
+                    });
+                    let out =
+                        bootstrap_ollama_ready(&config, false, Some(&model), Some(tx)).await?;
+                    let _ = printer.await;
+                    config.active_provider = ProviderKind::Ollama;
+                    config.frontier_model = out.active_model.clone();
+                    config.fast_model = out.active_model.clone();
+                    let _ = config.save();
+                    println!("✓ `{}` modeli indirildi ve varsayılan olarak kaydedildi.", out.active_model);
                     Ok(())
                 }
             }

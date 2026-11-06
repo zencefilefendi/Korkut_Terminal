@@ -9,6 +9,10 @@ use crate::gates::{PromptCacheTracker, SteppedTodoBoard};
 use crate::graphics::detect_graphics_protocol;
 use crate::indexer::{RepoSymbolMap, build_repo_map};
 use crate::memory::{MemoryStore, SessionSummary};
+use crate::ollama_setup::{
+    HardwareSpec, OllamaBootstrapResult, bootstrap_ollama_ready, model_matches,
+    ollama_status_report, recommend_ollama_model,
+};
 use crate::providers::{LlmResponse, ProviderClient};
 use crate::pty_pane::EmbeddedPty;
 use crate::router::SmartRouter;
@@ -156,6 +160,12 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         name: "/provider",
         usage: "/provider <openrouter|anthropic|openai|gemini|ollama>",
         description: "Aktif sıfır-telemetri LLM sağlayıcısını seç",
+        takes_args: true,
+    },
+    SlashCommandDef {
+        name: "/ollama",
+        usage: "/ollama [status|setup|pull <model>]",
+        description: "Yerel Ollama kurulumunu, sunucusunu ve donanıma uygun modeli yönet",
         takes_args: true,
     },
     SlashCommandDef {
@@ -402,6 +412,7 @@ enum InternalEvent {
     },
     RepoMapReady(RepoSymbolMap),
     OllamaProbed(Vec<String>),
+    OllamaBootstrapDone(std::result::Result<OllamaBootstrapResult, String>),
 }
 
 pub struct AppState {
@@ -601,9 +612,13 @@ impl AppState {
             }
         }
 
-        // Kick off non-blocking background AST map scan & local Ollama model discovery.
+        // Kick off non-blocking background AST map scan & local Ollama auto-bootstrap / discovery.
         app.spawn_repo_map_refresh();
-        app.spawn_ollama_probe();
+        if app.config.active_provider == ProviderKind::Ollama {
+            app.spawn_ollama_startup();
+        } else {
+            app.spawn_ollama_probe();
+        }
         let _ = shell_git_fallback_update(&mut app);
 
         app
@@ -772,6 +787,37 @@ impl AppState {
         handle.spawn(async move {
             let models = client.probe_ollama_models(&url).await;
             let _ = tx.send(InternalEvent::OllamaProbed(models));
+        });
+    }
+
+    fn spawn_ollama_startup(&self) {
+        #[cfg(test)]
+        {
+            self.spawn_ollama_probe();
+        }
+        #[cfg(not(test))]
+        {
+            self.spawn_ollama_bootstrap(false, None);
+        }
+    }
+
+    fn spawn_ollama_bootstrap(&self, force_optimal: bool, explicit_model: Option<String>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let cfg = self.config.clone();
+        let ui_tx = self.ui_tx.clone();
+        let internal_tx = self.internal_tx.clone();
+        handle.spawn(async move {
+            let res = bootstrap_ollama_ready(
+                &cfg,
+                force_optimal,
+                explicit_model.as_deref(),
+                Some(ui_tx),
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = internal_tx.send(InternalEvent::OllamaBootstrapDone(res));
         });
     }
 
@@ -1149,6 +1195,49 @@ impl AppState {
             InternalEvent::OllamaProbed(models) => {
                 self.ollama_models = models;
             }
+            InternalEvent::OllamaBootstrapDone(res) => match res {
+                Ok(out) => {
+                    self.ollama_models = out.installed_models.clone();
+                    let mut config_changed = false;
+                    if self.config.active_provider == ProviderKind::Ollama {
+                        if out.pulled_model_now.is_some()
+                            || !model_matches(&self.ollama_models, &self.config.frontier_model)
+                        {
+                            self.config.frontier_model = out.active_model.clone();
+                            config_changed = true;
+                        }
+                        if out.pulled_model_now.is_some()
+                            || !model_matches(&self.ollama_models, &self.config.fast_model)
+                        {
+                            self.config.fast_model = out.active_model.clone();
+                            config_changed = true;
+                        }
+                    }
+                    if config_changed {
+                        let _ = self.config.save();
+                    }
+                    if out.installed_now || out.daemon_started_now || out.pulled_model_now.is_some()
+                    {
+                        self.push_notice(
+                            false,
+                            format!(
+                                "🦙 Yerel Yapay Zeka Hazır: `{}` aktif! ({} · {:.0} GB RAM · %0 Telemetri · Ücretsiz)",
+                                out.active_model,
+                                out.hardware.cpu_brand,
+                                out.hardware.total_ram_gib
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.push_notice(
+                        true,
+                        format!(
+                            "Yerel Ollama otomatik hazırlık uyarısı: {err}\nİpucu: Tekrar denemek için `/ollama setup` veya bulut sağlayıcı için `/key` kullanabilirsiniz."
+                        ),
+                    );
+                }
+            },
         }
     }
 
@@ -2555,7 +2644,7 @@ impl AppState {
                     }
                 };
                 if provider == ProviderKind::Ollama {
-                    self.spawn_ollama_probe();
+                    self.spawn_ollama_startup();
                 }
                 self.push_notice(
                     false,
@@ -2565,6 +2654,43 @@ impl AppState {
                         self.config.frontier_model
                     ),
                 );
+            }
+            "/ollama" => {
+                let mut oparts = rest.splitn(2, char::is_whitespace);
+                let sub = oparts.next().unwrap_or("").trim().to_ascii_lowercase();
+                let arg = oparts.next().unwrap_or("").trim().to_string();
+                match sub.as_str() {
+                    "" | "status" | "durum" => {
+                        let cfg = self.config.clone();
+                        let ui_tx = self.ui_tx.clone();
+                        tokio::spawn(async move {
+                            let rep = ollama_status_report(&cfg).await;
+                            let _ = ui_tx.send(UiEvent::SystemNotice(rep));
+                        });
+                    }
+                    "setup" | "kur" | "auto" => {
+                        self.config.active_provider = ProviderKind::Ollama;
+                        self.push_notice(
+                            false,
+                            "🦙 Yerel Ollama kurulumu, arka plan sunucusu ve donanıma en uygun model kontrolü başlatıldı...",
+                        );
+                        self.spawn_ollama_bootstrap(true, None);
+                    }
+                    "pull" | "indir" => {
+                        if arg.is_empty() {
+                            self.push_notice(true, "Kullanım: `/ollama pull <model_adı>`");
+                        } else {
+                            self.config.active_provider = ProviderKind::Ollama;
+                            self.spawn_ollama_bootstrap(false, Some(arg));
+                        }
+                    }
+                    _ => {
+                        self.push_notice(
+                            true,
+                            "Kullanım: `/ollama [status|setup|pull <model>]`",
+                        );
+                    }
+                }
             }
             "/key" => {
                 let mut kparts = rest.splitn(2, char::is_whitespace);
@@ -3496,7 +3622,10 @@ fn default_models_for_provider(provider: ProviderKind) -> (&'static str, &'stati
         ProviderKind::Anthropic => ("claude-sonnet-4-20250514", "claude-3-5-haiku-latest"),
         ProviderKind::OpenAI => ("gpt-4.1", "gpt-4.1-mini"),
         ProviderKind::Gemini => ("gemini-2.5-pro", "gemini-2.5-flash"),
-        ProviderKind::Ollama => ("qwen2.5-coder:14b", "qwen2.5-coder:7b"),
+        ProviderKind::Ollama => {
+            let opt = recommend_ollama_model(&HardwareSpec::detect()).model;
+            (opt, opt)
+        }
     }
 }
 

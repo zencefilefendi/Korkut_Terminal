@@ -39,7 +39,8 @@ Bu doküman, **Korkut Terminal (`korkut`)** projesinin tüm mühendislik kararla
 19. **`worktree.rs`** — `.korkut-worktrees/` yöneticisi ve macOS APFS `clonefile(2)` sıfır-kopya `target/` derleme önbelleği ısındırıcısı (`warm_rust_target_cow`).
 20. **`sandbox.rs`** — macOS `/usr/bin/sandbox-exec` (Seatbelt SBPL) profil üreticisi (`StrictWorkspace`, `WorkspaceWithNetwork`, `HostTrusted`), deterministik komut risk sınıflandırıcısı ve ortam değişkeni sır temizleyicisi.
 21. **`shell.rs`** — Kalıcı çalışma dizini (`cd`), ortam değişkeni (`export`) ve geçmiş koruyan `StatefulShell` + etkileşimli TUI programları (`vim`, `nvim`, `htop`, `less`, `ssh`) için ham TTY devri.
-22. **`providers.rs`** — Sıfır-telemetrili yerel HTTP/SSE istemcisi (`OpenRouter`, `Anthropic`, `OpenAI`, `Gemini`, `Ollama`) + Anthropic `cache_control` önbellek başlıkları.
+22. **`ollama_setup.rs`** — Sıfır-dokunuşlu yerel yapay zeka hazırlayıcısı: açılışta Ollama yoksa Homebrew ile kurar, `ollama serve` sunucusunu `127.0.0.1:11434` üzerinde Metal `FlashAttention + Q8_0 KV Cache` ile başlatır ve RAM + boş APFS disk alanını ölçerek en ideal kodlama modelini (`qwen2.5-coder:7b` / `14b` / `3b`) otomatik seçip indirir.
+23. **`providers.rs`** — Sıfır-telemetrili yerel HTTP/SSE istemcisi (`OpenRouter`, `Anthropic`, `OpenAI`, `Gemini`, `Ollama`) + Anthropic `cache_control` önbellek başlıkları.
 23. **`router.rs`** — Görev karmaşıklığına göre Frontier ve Hızlı model arasında otomatik seçim yapan `SmartRouter`.
 24. **`memory.rs`** — SQLite WAL + FTS5 (`BM25`) tabanlı %100 yerel proje hafızası ve çoklu oturum (`sessions`) kayıt/arama motoru.
 25. **`indexer.rs`** — Rust, Python, TypeScript/JS ve Go dosyaları için hızlı sembol/AST özet haritası üreticisi.
