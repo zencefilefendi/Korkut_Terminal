@@ -1,3 +1,7 @@
+# Yerel `vendor/` önbelleği mevcutken %100 çevrimdışı ve deterministik derleme sağlar.
+# Depoyu yeni bir bilgisayara klonladığınızda `vendor/` klasörü henüz yoksa,
+# ilk derlemeden önce `rm .cargo/config.toml` yapabilir veya `cargo vendor` ile önbelleği oluşturabilirsiniz.
+
 [source.crates-io]
 replace-with = "vendored-sources"
 
