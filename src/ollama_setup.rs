@@ -260,15 +260,20 @@ pub async fn ensure_ollama_daemon_running(
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
 
-    StdCommand::new(ollama_bin)
-        .arg("serve")
+    let mut cmd = StdCommand::new(ollama_bin);
+    cmd.arg("serve")
         .env("OLLAMA_HOST", "127.0.0.1:11434")
         .env("OLLAMA_FLASH_ATTENTION", "1")
         .env("OLLAMA_KV_CACHE_TYPE", "q8_0")
         .stdin(Stdio::null())
         .stdout(stdout_file)
-        .stderr(stderr_file)
-        .spawn()
+        .stderr(stderr_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
         .with_context(|| format!("`{} serve` başlatılamadı", ollama_bin.display()))?;
 
     for _ in 0..32 {
