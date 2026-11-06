@@ -105,7 +105,9 @@ pub fn install_desktop_apps(include_desktop_shortcut: bool) -> Result<Vec<PathBu
 
     let mut installed = Vec::new();
     let user_apps = home_path.join("Applications");
-    installed.push(write_app_bundle(&user_apps)?);
+    let apps_bundle = write_app_bundle(&user_apps)?;
+    register_spotlight_and_launch_services(&apps_bundle);
+    installed.push(apps_bundle);
 
     if include_desktop_shortcut {
         let desktop_dir = home_path.join("Desktop");
@@ -115,6 +117,75 @@ pub fn install_desktop_apps(include_desktop_shortcut: bool) -> Result<Vec<PathBu
     }
 
     Ok(installed)
+}
+
+/// Registers an `.app` bundle with macOS LaunchServices (`lsregister`) and Spotlight (`mdimport`).
+pub fn register_spotlight_and_launch_services(app_bundle: &Path) {
+    let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    if Path::new(lsregister).exists() {
+        let _ = Command::new(lsregister)
+            .arg("-f")
+            .arg(app_bundle)
+            .output();
+    }
+    let _ = Command::new("/usr/bin/mdimport").arg(app_bundle).output();
+}
+
+/// Checks whether `Korkut Terminal.app` is currently pinned in `com.apple.dock` (`persistent-apps`).
+pub fn is_pinned_in_macos_dock() -> bool {
+    let Ok(out) = Command::new("/usr/bin/defaults")
+        .args(["export", "com.apple.dock", "-"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    xml.contains("Korkut%20Terminal.app") || xml.contains("Korkut Terminal.app")
+}
+
+/// Ensures `~/Applications/Korkut Terminal.app` is installed, registered with Spotlight,
+/// and permanently pinned to the macOS Dock ("Dock'ta Tut"). Returns `Ok(true)` if newly added,
+/// or `Ok(false)` if it was already pinned.
+pub fn pin_to_macos_dock() -> Result<bool> {
+    let home = std::env::var("HOME").context("HOME ortam değişkeni bulunamadı")?;
+    let user_apps = PathBuf::from(home).join("Applications");
+    let app_bundle = write_app_bundle(&user_apps)?;
+    register_spotlight_and_launch_services(&app_bundle);
+
+    if is_pinned_in_macos_dock() {
+        let _ = Command::new("/usr/bin/killall").arg("Dock").status();
+        return Ok(false);
+    }
+
+    let tile_xml = render_dock_tile_xml(&app_bundle);
+    let status = Command::new("/usr/bin/defaults")
+        .args(["write", "com.apple.dock", "persistent-apps", "-array-add", &tile_xml])
+        .status()
+        .context("`defaults write com.apple.dock` çalıştırılamadı")?;
+
+    if !status.success() {
+        anyhow::bail!("macOS Dock yapılandırması güncellenemedi (çıkış kodu: {status})");
+    }
+
+    let _ = Command::new("/usr/bin/killall").arg("Dock").status();
+    Ok(true)
+}
+
+fn render_dock_tile_xml(app_bundle: &Path) -> String {
+    let raw_path = app_bundle.to_string_lossy();
+    let trimmed = raw_path.trim_end_matches('/');
+    let encoded_path = trimmed
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace(' ', "%20");
+    let file_url = format!("file://{encoded_path}/");
+    format!(
+        "<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>{file_url}</string><key>_CFURLStringType</key><integer>15</integer></dict><key>file-label</key><string>Korkut Terminal</string></dict><key>tile-type</key><string>file-tile</string></dict>"
+    )
 }
 
 /// Launches a new native macOS window running Korkut Terminal immediately.
@@ -141,6 +212,7 @@ pub fn desktop_status_report() -> String {
     let home_path = PathBuf::from(&home);
     let desktop_app = home_path.join("Desktop").join(APP_BUNDLE_NAME);
     let apps_app = home_path.join("Applications").join(APP_BUNDLE_NAME);
+    let dock_pinned = is_pinned_in_macos_dock();
     let preferred = detect_preferred_mac_terminal();
 
     format!(
@@ -148,8 +220,9 @@ pub fn desktop_status_report() -> String {
          ─────────────────────────────────────────────────────────\n\
          • Masaüstü İkonu   : {} ({})\n\
          • Spotlight / Apps : {} ({})\n\
+         • macOS Dock Sabit : {} (`korkut desktop dock` ile sabitlenir)\n\
          • Tercih Edilen Uç : {}\n\
-         • İpucu            : Kurmak/güncellemek için `korkut desktop install` veya TUI içinde `/desktop install` çalıştırın.",
+         • İpucu            : Kurmak/güncellemek için `korkut desktop install` veya `/desktop dock` çalıştırın.",
         if desktop_app.exists() {
             "🟢 KURULU"
         } else {
@@ -162,6 +235,11 @@ pub fn desktop_status_report() -> String {
             "⚪ Kurulu değil"
         },
         apps_app.display(),
+        if dock_pinned {
+            "🟢 DOCK'TA TUTULUYOR"
+        } else {
+            "⚪ Sabitlenmemiş"
+        },
         preferred.display_name(),
     )
 }
@@ -330,5 +408,13 @@ mod tests {
         assert!(script.contains("Ghostty.app"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dock_tile_xml_encodes_spaces_and_trailing_slash() {
+        let xml = render_dock_tile_xml(Path::new("/Users/test/Applications/Korkut Terminal.app"));
+        assert!(xml.contains("file:///Users/test/Applications/Korkut%20Terminal.app/"));
+        assert!(xml.contains("<string>Korkut Terminal</string>"));
+        assert!(xml.contains("<string>file-tile</string>"));
     }
 }

@@ -4,7 +4,9 @@ use korkut::agents::run_agent_turn;
 use korkut::app::run_interactive_tui;
 use korkut::config::KorkutConfig;
 use korkut::daemon::{DaemonClient, DaemonResponse, DaemonServer, default_socket_path};
-use korkut::desktop::{desktop_status_report, install_desktop_apps, launch_desktop_window};
+use korkut::desktop::{
+    desktop_status_report, install_desktop_apps, launch_desktop_window, pin_to_macos_dock,
+};
 use korkut::graphics::detect_graphics_protocol;
 use korkut::indexer::build_repo_map;
 use korkut::memory::MemoryStore;
@@ -110,6 +112,8 @@ enum DesktopAction {
     },
     /// Yeni bir yerel macOS penceresinde Korkut Terminal'i hemen aç
     Launch,
+    /// Korkut Terminal.app paketini Spotlight'a kaydet ve macOS Dock'a kalıcı sabitle ("Dock'ta Tut")
+    Dock,
     /// Kurulu macOS `.app` paketlerinin durumunu göster
     Status,
 }
@@ -418,6 +422,19 @@ async fn main() -> Result<()> {
                 DesktopAction::Launch => {
                     launch_desktop_window(Some(&initial_cwd))?;
                     println!("✓ Korkut Terminal yeni macOS penceresinde başlatıldı.");
+                    Ok(())
+                }
+                DesktopAction::Dock => {
+                    let newly_pinned = pin_to_macos_dock()?;
+                    if newly_pinned {
+                        println!(
+                            "📌 Korkut Terminal.app Spotlight indeksine kaydedildi ve macOS Dock'a kalıcı olarak sabitlendi (\"Dock'ta Tut\")."
+                        );
+                    } else {
+                        println!(
+                            "✓ Korkut Terminal.app zaten macOS Dock'ta sabitlenmiş durumda (Dock ve Spotlight yenilendi)."
+                        );
+                    }
                     Ok(())
                 }
                 DesktopAction::Status => {

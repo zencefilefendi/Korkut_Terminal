@@ -2,7 +2,9 @@ use crate::agents::run_agent_turn;
 use crate::bg_tasks::BgTaskManager;
 use crate::config::KorkutConfig;
 use crate::daemon::{DaemonClient, DaemonResponse, codename_for_index, default_socket_path};
-use crate::desktop::{desktop_status_report, install_desktop_apps, launch_desktop_window};
+use crate::desktop::{
+    desktop_status_report, install_desktop_apps, launch_desktop_window, pin_to_macos_dock,
+};
 use crate::gates::{PromptCacheTracker, SteppedTodoBoard};
 use crate::graphics::detect_graphics_protocol;
 use crate::indexer::{RepoSymbolMap, build_repo_map};
@@ -3048,7 +3050,18 @@ impl AppState {
                     ),
                     Err(e) => self.push_notice(true, format!("Pencere açılamadı: {e}")),
                 },
-                _ => self.push_notice(true, "Kullanım: `/desktop [status|install|launch]`"),
+                "dock" | "pin" | "sabitle" => match pin_to_macos_dock() {
+                    Ok(true) => self.push_notice(
+                        false,
+                        "📌 `Korkut Terminal.app` Spotlight'a kaydedildi ve macOS Dock'a kalıcı olarak sabitlendi (\"Dock'ta Tut\").",
+                    ),
+                    Ok(false) => self.push_notice(
+                        false,
+                        "✓ `Korkut Terminal.app` zaten macOS Dock'ta sabitlenmiş durumda (Dock yenilendi).",
+                    ),
+                    Err(e) => self.push_notice(true, format!("Dock sabitleme hatası: {e}")),
+                },
+                _ => self.push_notice(true, "Kullanım: `/desktop [status|install|dock|launch]`"),
             },
             "/resume" => {
                 if rest.eq_ignore_ascii_case("latest") || rest.eq_ignore_ascii_case("son") {

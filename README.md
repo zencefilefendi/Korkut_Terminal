@@ -73,8 +73,9 @@ korkut
 ```bash
 korkut                        # 120 FPS İnteraktif Hibrit Terminal + Mekansal AI Üssü
 korkut desktop install        # Masaüstü ve ~/Applications altına Korkut Terminal.app kur
+korkut desktop dock           # Spotlight'a kaydet ve macOS Dock'a kalıcı sabitle ("Dock'ta Tut")
 korkut desktop launch         # Yeni bir yerel macOS penceresinde Korkut'u aç
-korkut desktop status         # Masaüstü uygulaması ve terminal emülatörü durumunu göster
+korkut desktop status         # Masaüstü, Spotlight ve Dock durumunu göster
 korkut serve                  # korkutd arka plan sunucusunu 0600 Unix soketinde başlat
 korkut status                 # korkutd sunucusu ve son oturumların durumunu sorgula
 korkut doctor                 # Seatbelt, APFS CoW, Şema Diyeti, FTS5, Ollama ve API denetimi
