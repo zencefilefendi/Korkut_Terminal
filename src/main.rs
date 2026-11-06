@@ -1,0 +1,364 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use korkut::agents::run_agent_turn;
+use korkut::app::run_interactive_tui;
+use korkut::config::KorkutConfig;
+use korkut::indexer::build_repo_map;
+use korkut::memory::MemoryStore;
+use korkut::providers::ProviderClient;
+use korkut::sandbox::{classify_command_risk, is_seatbelt_available, scrub_env_vars};
+use korkut::selfdev::run_self_build_and_install;
+use korkut::shell::StatefulShell;
+use korkut::swarm::run_swarm_goal;
+use korkut::tools::ToolContext;
+use korkut::types::{AgentRole, ChatMessage, OperatingMode, ProviderKind, RiskLevel, UiEvent};
+use std::path::PathBuf;
+use tokio::sync::mpsc;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "korkut",
+    version,
+    about = "🐺 Korkut Terminal — Çekirdek Sandbox Korumalı, Sıfır-Telemetrili Hibrit Terminal ve Çoklu-Ajan Kodlama Üssü"
+)]
+struct Cli {
+    /// Başlangıç çalışma dizini (varsayılan: mevcut dizin)
+    #[arg(short = 'C', long)]
+    cwd: Option<PathBuf>,
+
+    /// Başlangıç modu: terminal | agent | swarm
+    #[arg(short, long)]
+    mode: Option<String>,
+
+    /// Hot-reload (`execvp`) sonrası oturum özetinden devam et
+    #[arg(long, hide = true)]
+    resume_snapshot: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Tek seferlik hızlı AI ajan sorusu veya kod görevi çalıştır
+    Ask {
+        /// Görev veya soru metni
+        prompt: String,
+        /// Uzman ajan rolü: architect | coder | sentinel | scout | verifier
+        #[arg(short, long, default_value = "architect")]
+        role: String,
+    },
+    /// Paralel Git-Worktree Sürü (Swarm) orkestrasyonunu başlat
+    Swarm {
+        /// Sürü hedefi
+        goal: String,
+    },
+    /// Komutu Korkut Seatbelt Çekirdek Sandbox'ı ve Sır Temizleyicisi içinde çalıştır
+    Exec {
+        /// Çalıştırılacak kabuk komutu
+        command: String,
+    },
+    /// Kod tabanının sembol/AST haritasını çıkar (düşük token'lı mimari özet)
+    Map {
+        /// Taranacak dizin
+        path: Option<PathBuf>,
+        /// Taranacak maksimum dosya sayısı
+        #[arg(short, long, default_value_t = 100)]
+        max_files: usize,
+    },
+    /// Yerel çevrimdışı SQLite FTS5 hafızasını yönet
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
+    /// Sistem, Seatbelt Sandbox, SQLite FTS5, Git, Ollama ve API sağlayıcı sağlık denetimi
+    Doctor,
+    /// Korkut Terminal'i kendi kaynak kodundan test edip derle ve ~/.local/bin/korkut'u güncelle
+    SelfBuild,
+}
+
+#[derive(Subcommand, Debug)]
+enum MemoryAction {
+    /// FTS5 BM25 ile hafızada ara
+    Search { query: String },
+    /// Yeni mimari karar veya not kaydet
+    Add {
+        title: String,
+        content: String,
+        #[arg(short, long, default_value = "architecture")]
+        category: String,
+    },
+    /// Son kayıtları listele
+    List,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let initial_cwd = match cli.cwd {
+        Some(p) => p,
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let mut config = KorkutConfig::load();
+
+    if let Some(mode_str) = &cli.mode {
+        match mode_str.to_ascii_lowercase().as_str() {
+            "terminal" | "shell" | "sh" => config.default_mode = OperatingMode::Terminal,
+            "agent" | "ai" | "ajan" => config.default_mode = OperatingMode::Agent,
+            "swarm" | "suru" => config.default_mode = OperatingMode::Swarm,
+            _ => {}
+        }
+    }
+
+    match cli.command {
+        None => run_interactive_tui(initial_cwd, config, cli.resume_snapshot).await,
+        Some(Commands::Ask { prompt, role }) => {
+            let agent_role = AgentRole::from_slug(&role).unwrap_or(AgentRole::Architect);
+            let client = ProviderClient::new();
+            let memory = MemoryStore::open_default().ok();
+            let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
+
+            let printer = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        UiEvent::StreamDelta(chunk) => {
+                            use std::io::Write;
+                            print!("{chunk}");
+                            let _ = std::io::stdout().flush();
+                        }
+                        UiEvent::ToolStarted {
+                            agent,
+                            tool_name,
+                            summary,
+                        } => {
+                            eprintln!("\n[{} -> {}] {}", agent.title_tr(), tool_name, summary);
+                        }
+                        UiEvent::ApprovalNeeded(req) => {
+                            eprintln!(
+                                "\n[GÜVENLİK KAPISI] Onay gerektiren işlem başsız (headless) modda engellendi: {} ({})",
+                                req.command_or_action, req.reason
+                            );
+                            let _ = req.respond_to.send(korkut::types::ApprovalDecision::Deny);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let tool_ctx = ToolContext::new(initial_cwd, config.sandbox_policy, Some(tx));
+            let mut history: Vec<ChatMessage> = Vec::new();
+            let resp = run_agent_turn(
+                agent_role,
+                &config,
+                &client,
+                &mut history,
+                &prompt,
+                &tool_ctx,
+                memory.as_ref(),
+            )
+            .await?;
+            drop(tool_ctx);
+            let _ = printer.await;
+            println!(
+                "\n\n── Model: {} | Token: {} in / {} out | Tahmini Maliyet: ${:.5} ──",
+                resp.model,
+                resp.usage.input_tokens,
+                resp.usage.output_tokens,
+                resp.usage.estimated_cost_usd
+            );
+            Ok(())
+        }
+        Some(Commands::Swarm { goal }) => {
+            let client = ProviderClient::new();
+            let memory = MemoryStore::open_default().ok();
+            let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
+
+            let printer = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        UiEvent::SwarmStatusUpdate(workers) => {
+                            eprintln!("── Swarm Durumu ({} ajan) ──", workers.len());
+                            for w in workers {
+                                eprintln!(
+                                    "  • [{}] {} ({:?}): {}",
+                                    w.role.title_tr(),
+                                    w.task_title,
+                                    w.state,
+                                    w.detail
+                                );
+                            }
+                        }
+                        UiEvent::ApprovalNeeded(req) => {
+                            let _ = req.respond_to.send(korkut::types::ApprovalDecision::Deny);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let tool_ctx = ToolContext::new(initial_cwd, config.sandbox_policy, Some(tx));
+            let (summary, outcomes) =
+                run_swarm_goal(&goal, &config, &client, &tool_ctx, memory.as_ref()).await?;
+            drop(tool_ctx);
+            let _ = printer.await;
+
+            println!("\n=== 🐝 KORKUT SWARM ÖZETİ ===\n{summary}\n");
+            for o in outcomes {
+                println!(
+                    "• [{}] {} — Başarı: {} | Birleştirildi: {}",
+                    o.role.title_tr(),
+                    o.title,
+                    o.succeeded,
+                    o.merged
+                );
+            }
+            Ok(())
+        }
+        Some(Commands::Exec { command }) => {
+            let risk = classify_command_risk(&command, &initial_cwd);
+            if let RiskLevel::Blocked { reason } = risk {
+                anyhow::bail!("Güvenlik politikası komutu engelledi: {reason}");
+            }
+            let mut shell = StatefulShell::new(initial_cwd);
+            let res = shell.execute(&command, config.sandbox_policy, None).await?;
+            if !res.stdout.is_empty() {
+                print!("{}", res.stdout);
+            }
+            if !res.stderr.is_empty() {
+                eprint!("{}", res.stderr);
+            }
+            std::process::exit(res.exit_code);
+        }
+        Some(Commands::Map { path, max_files }) => {
+            let target = path.unwrap_or(initial_cwd);
+            let map = build_repo_map(&target, max_files)?;
+            println!(
+                "=== 🗺 KORKUT KOD HARİTASI ({} dosya, {} sembol) ===\n{}",
+                map.files_scanned, map.total_symbols, map.formatted_map
+            );
+            Ok(())
+        }
+        Some(Commands::Memory { action }) => {
+            let store = MemoryStore::open_default()?;
+            match action {
+                MemoryAction::Add {
+                    title,
+                    content,
+                    category,
+                } => {
+                    let id = store.remember(&initial_cwd, &category, &title, &content)?;
+                    println!("✓ Hafızaya kaydedildi (#{id}): {title}");
+                }
+                MemoryAction::Search { query } => {
+                    let hits = store.search(Some(&initial_cwd), &query, 10)?;
+                    if hits.is_empty() {
+                        println!("Sonuç bulunamadı: {query}");
+                    } else {
+                        for m in hits {
+                            println!("[#{} | {}] {}\n  {}\n", m.id, m.category, m.title, m.content);
+                        }
+                    }
+                }
+                MemoryAction::List => {
+                    let items = store.recent(Some(&initial_cwd), 15)?;
+                    if items.is_empty() {
+                        println!("Henüz kayıtlı hafıza notu yok.");
+                    } else {
+                        for m in items {
+                            println!(
+                                "[#{} | {} | {}] {}\n  {}",
+                                m.id, m.category, m.created_at, m.title, m.content
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some(Commands::Doctor) => run_doctor(&initial_cwd, &config).await,
+        Some(Commands::SelfBuild) => {
+            let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
+            let printer = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if let UiEvent::SelfBuildOutput(line) = ev {
+                        println!("{line}");
+                    }
+                }
+            });
+            let bin = run_self_build_and_install(Some(tx)).await?;
+            let _ = printer.await;
+            println!("✓ Korkut başarıyla derlendi ve kuruldu: {}", bin.display());
+            Ok(())
+        }
+    }
+}
+
+async fn run_doctor(cwd: &PathBuf, config: &KorkutConfig) -> Result<()> {
+    println!("🐺 KORKUT TERMINAL — SİSTEM VE GÜVENLİK DENETİMİ (DOCTOR)");
+    println!("─────────────────────────────────────────────────────────");
+    println!("• Çalışma Dizini       : {}", cwd.display());
+    println!(
+        "• Kaynak Kod Üssü      : {}",
+        KorkutConfig::source_repo_path().display()
+    );
+    println!("• Telemetri / İzleme   : KAPALI ( Derleme zamanında %0 telemetri kodu )");
+    println!(
+        "• macOS Seatbelt       : {}",
+        if is_seatbelt_available() {
+            "✓ AKTİF (/usr/bin/sandbox-exec hazır)"
+        } else {
+            "⚠ Bulunamadı"
+        }
+    );
+    let scrubbed = scrub_env_vars();
+    println!(
+        "• Sır Temizleyici      : ✓ AKTİF ({} güvenli ortam değişkeni alt süreçlere aktarılıyor)",
+        scrubbed.len()
+    );
+    match MemoryStore::open_default() {
+        Ok(s) => println!(
+            "• Yerel Hafıza (FTS5)  : ✓ HAZIR ({})",
+            s.db_path().display()
+        ),
+        Err(e) => println!("• Yerel Hafıza (FTS5)  : ✗ Hata ({e})"),
+    }
+    println!(
+        "• Aktif Sağlayıcı      : {} (Frontier: {} | Hızlı: {})",
+        config.active_provider.as_str(),
+        config.frontier_model,
+        config.fast_model
+    );
+    for p in ProviderKind::all() {
+        let status = match p {
+            ProviderKind::Ollama => {
+                let models = ProviderClient::new()
+                    .probe_ollama_models(&config.ollama_base_url)
+                    .await;
+                if models.is_empty() {
+                    format!("Çevrimdışı / model yok ({})", config.ollama_base_url)
+                } else {
+                    format!("✓ {} yerel model hazır ({})", models.len(), models.join(", "))
+                }
+            }
+            other => {
+                if config.has_configured_credentials(*other) {
+                    "✓ API anahtarı tanımlı".to_string()
+                } else {
+                    "○ Tanımlı değil (/key komutu veya ortam değişkeni ile eklenebilir)".to_string()
+                }
+            }
+        };
+        println!("  - {:<18} : {}", p.as_str(), status);
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let global_bin = PathBuf::from(home).join(".local/bin/korkut");
+    println!(
+        "• Global Başlatıcı     : {}",
+        if global_bin.exists() {
+            format!("✓ Kurulu ({})", global_bin.display())
+        } else {
+            format!("○ Henüz kurulmadı (`korkut self-build` ile kurulur)")
+        }
+    );
+    Ok(())
+}
