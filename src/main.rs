@@ -4,6 +4,7 @@ use korkut::agents::run_agent_turn;
 use korkut::app::run_interactive_tui;
 use korkut::config::KorkutConfig;
 use korkut::daemon::{DaemonClient, DaemonResponse, DaemonServer, default_socket_path};
+use korkut::desktop::{desktop_status_report, install_desktop_apps, launch_desktop_window};
 use korkut::graphics::detect_graphics_protocol;
 use korkut::indexer::build_repo_map;
 use korkut::memory::MemoryStore;
@@ -92,6 +93,25 @@ enum Commands {
     },
     /// Korkut Terminal'i kendi kaynak kodundan test edip derle ve ~/.local/bin/korkut'u güncelle
     SelfBuild,
+    /// macOS Masaüstü / Spotlight uygulamasını (`Korkut Terminal.app`) kur, başlat veya denetle
+    Desktop {
+        #[command(subcommand)]
+        action: Option<DesktopAction>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, Copy)]
+enum DesktopAction {
+    /// `~/Applications/Korkut Terminal.app` ve `~/Desktop/Korkut Terminal.app` paketlerini kur
+    Install {
+        /// Masaüstüne kısayol kopyalamadan yalnızca ~/Applications altına kur
+        #[arg(long)]
+        no_desktop_shortcut: bool,
+    },
+    /// Yeni bir yerel macOS penceresinde Korkut Terminal'i hemen aç
+    Launch,
+    /// Kurulu macOS `.app` paketlerinin durumunu göster
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -377,6 +397,35 @@ async fn main() -> Result<()> {
             println!("✓ Korkut başarıyla derlendi ve kuruldu: {}", bin.display());
             Ok(())
         }
+        Some(Commands::Desktop { action }) => {
+            let act = action.unwrap_or(DesktopAction::Install {
+                no_desktop_shortcut: false,
+            });
+            match act {
+                DesktopAction::Install {
+                    no_desktop_shortcut,
+                } => {
+                    let paths = install_desktop_apps(!no_desktop_shortcut)?;
+                    println!("🐺 Korkut Terminal macOS uygulaması kuruldu:");
+                    for p in paths {
+                        println!("  ✓ {}", p.display());
+                    }
+                    println!(
+                        "• Masaüstünden çift tıklayarak veya Cmd+Space -> \"Korkut Terminal\" yazarak açabilirsiniz."
+                    );
+                    Ok(())
+                }
+                DesktopAction::Launch => {
+                    launch_desktop_window(Some(&initial_cwd))?;
+                    println!("✓ Korkut Terminal yeni macOS penceresinde başlatıldı.");
+                    Ok(())
+                }
+                DesktopAction::Status => {
+                    println!("{}", desktop_status_report());
+                    Ok(())
+                }
+            }
+        }
     }
 }
 
@@ -470,14 +519,22 @@ async fn run_doctor(cwd: &PathBuf, config: &KorkutConfig) -> Result<()> {
         println!("  - {:<18} : {}", p.as_str(), status);
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    let global_bin = PathBuf::from(home).join(".local/bin/korkut");
+    let home_path = PathBuf::from(&home);
+    let global_bin = home_path.join(".local/bin/korkut");
     println!(
         "• Global Başlatıcı     : {}",
         if global_bin.exists() {
             format!("✓ Kurulu ({})", global_bin.display())
         } else {
-            format!("○ Henüz kurulmadı (`korkut self-build` ile kurulur)")
+            "○ Henüz kurulmadı (`korkut self-build` ile kurulur)".to_string()
         }
+    );
+    let desktop_app = home_path.join("Desktop/Korkut Terminal.app");
+    let apps_app = home_path.join("Applications/Korkut Terminal.app");
+    println!(
+        "• macOS Masaüstü App   : Masaüstü [{}] | Spotlight/Apps [{}] (`korkut desktop install`)",
+        if desktop_app.exists() { "✓" } else { "○" },
+        if apps_app.exists() { "✓" } else { "○" }
     );
     Ok(())
 }

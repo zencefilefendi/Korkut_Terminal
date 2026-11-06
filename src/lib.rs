@@ -3,6 +3,7 @@ pub mod app;
 pub mod bg_tasks;
 pub mod config;
 pub mod daemon;
+pub mod desktop;
 pub mod gates;
 pub mod graphics;
 pub mod indexer;

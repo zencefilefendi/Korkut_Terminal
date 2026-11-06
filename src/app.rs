@@ -2,6 +2,7 @@ use crate::agents::run_agent_turn;
 use crate::bg_tasks::BgTaskManager;
 use crate::config::KorkutConfig;
 use crate::daemon::{DaemonClient, DaemonResponse, codename_for_index, default_socket_path};
+use crate::desktop::{desktop_status_report, install_desktop_apps, launch_desktop_window};
 use crate::gates::{PromptCacheTracker, SteppedTodoBoard};
 use crate::graphics::detect_graphics_protocol;
 use crate::indexer::{RepoSymbolMap, build_repo_map};
@@ -280,6 +281,12 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         usage: "/daemon",
         description: "korkutd arka plan sunucusu ve Unix soket durumunu denetle",
         takes_args: false,
+    },
+    SlashCommandDef {
+        name: "/desktop",
+        usage: "/desktop [status|install|launch]",
+        description: "macOS Masaüstü ve Spotlight uygulamasını (`Korkut Terminal.app`) yönet",
+        takes_args: true,
     },
     SlashCommandDef {
         name: "/torus",
@@ -3016,6 +3023,33 @@ impl AppState {
                     let _ = ui_tx.send(UiEvent::SystemNotice(msg));
                 });
             }
+            "/desktop" => match rest.to_ascii_lowercase().as_str() {
+                "" | "status" | "durum" => {
+                    self.push_notice(false, desktop_status_report());
+                }
+                "install" | "kur" => match install_desktop_apps(true) {
+                    Ok(paths) => {
+                        let joined = paths
+                            .iter()
+                            .map(|p| format!("  ✓ `{}`", p.display()))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.push_notice(
+                            false,
+                            format!("🖥 `Korkut Terminal.app` macOS paketleri kuruldu:\n{joined}"),
+                        );
+                    }
+                    Err(e) => self.push_notice(true, format!("Masaüstü kurulum hatası: {e}")),
+                },
+                "launch" | "ac" => match launch_desktop_window(Some(&self.cwd)) {
+                    Ok(()) => self.push_notice(
+                        false,
+                        "✓ Yeni macOS Korkut Terminal penceresi açıldı.",
+                    ),
+                    Err(e) => self.push_notice(true, format!("Pencere açılamadı: {e}")),
+                },
+                _ => self.push_notice(true, "Kullanım: `/desktop [status|install|launch]`"),
+            },
             "/resume" => {
                 if rest.eq_ignore_ascii_case("latest") || rest.eq_ignore_ascii_case("son") {
                     let Some(mem) = self.memory.as_ref() else {
