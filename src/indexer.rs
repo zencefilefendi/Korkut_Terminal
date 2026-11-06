@@ -5,7 +5,7 @@ use std::path::Path;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_SYMBOLS_PER_FILE: usize = 48;
-const MAX_FORMATTED_MAP_CHARS: usize = 12_000;
+const MAX_FORMATTED_MAP_CHARS: usize = 24_000;
 const MAX_SIGNATURE_CHARS: usize = 115;
 
 const SKIPPED_DIRS: &[&str] = &[
@@ -520,6 +520,11 @@ fn format_symbol_tree(
 
     let mut out = String::new();
     let mut truncated = false;
+    let per_file_cap = if entries.len() > 1 {
+        (MAX_FORMATTED_MAP_CHARS / entries.len().max(1) / 64).clamp(6, MAX_SYMBOLS_PER_FILE)
+    } else {
+        MAX_SYMBOLS_PER_FILE
+    };
 
     for (rel_path, symbols) in entries {
         let header = format!("{rel_path}:\n");
@@ -530,7 +535,7 @@ fn format_symbol_tree(
         out.push_str(&header);
 
         for (idx, sym) in symbols.iter().enumerate() {
-            if idx >= MAX_SYMBOLS_PER_FILE {
+            if idx >= per_file_cap {
                 let rem = symbols.len() - idx;
                 let more_line = format!("  ... (+{rem} sembol daha)\n");
                 if out.len() + more_line.len() <= MAX_FORMATTED_MAP_CHARS {

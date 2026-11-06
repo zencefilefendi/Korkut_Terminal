@@ -1,9 +1,13 @@
 use crate::agents::{run_agent_turn, system_prompt_for_role};
 use crate::config::KorkutConfig;
+use crate::daemon::codename_for_index;
+use crate::gates::SteppedTodoBoard;
 use crate::indexer::build_repo_map;
 use crate::memory::MemoryStore;
 use crate::providers::ProviderClient;
 use crate::router::SmartRouter;
+use crate::schema_diet::ToolCategory;
+use crate::swarm_bus::SwarmBus;
 use crate::tools::ToolContext;
 use crate::types::{
     AgentRole, ChatMessage, SwarmTaskOutcome, SwarmTaskSpec, SwarmWorkerState, SwarmWorkerStatus,
@@ -13,6 +17,7 @@ use crate::worktree::WorktreeManager;
 use anyhow::Result;
 use futures_util::future::join_all;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 
@@ -101,16 +106,21 @@ HEDEF:\n{goal}"
 
     let tasks = parse_swarm_plan_json(&plan_resp.content, goal);
 
-    // Step 2: Initialize worker status board (`Queued`) and broadcast
+    // Step 2: Initialize worker status board (`Queued`) with mythological codenames and shared SwarmBus
+    let swarm_bus = SwarmBus::new();
     let initial_statuses: Vec<SwarmWorkerStatus> = tasks
         .iter()
-        .map(|t| SwarmWorkerStatus {
-            worker_id: t.id.clone(),
-            role: t.role,
-            task_title: t.title.clone(),
-            worktree_path: None,
-            state: SwarmWorkerState::Queued,
-            detail: "Sırada bekliyor".to_string(),
+        .enumerate()
+        .map(|(idx, t)| {
+            let (codename, emoji) = codename_for_index(idx);
+            SwarmWorkerStatus {
+                worker_id: format!("{emoji} {codename} ({})", t.id),
+                role: t.role,
+                task_title: t.title.clone(),
+                worktree_path: None,
+                state: SwarmWorkerState::Queued,
+                detail: format!("{emoji} {codename} · Sırada bekliyor"),
+            }
         })
         .collect();
 
@@ -120,7 +130,7 @@ HEDEF:\n{goal}"
         UiEvent::SwarmStatusUpdate(initial_statuses),
     );
 
-    // Step 3: Launch workers concurrently (isolated Git worktrees for mutating tasks when repo has commits)
+    // Step 3: Launch workers concurrently (isolated Git worktrees + APFS CoW target cache for mutating tasks)
     let repo_has_commits = WorktreeManager::new(base_tool_ctx.workspace.clone()).has_commits();
 
     let worker_futures = tasks.iter().cloned().enumerate().map(|(idx, task)| {
@@ -129,7 +139,9 @@ HEDEF:\n{goal}"
         let cli = client.clone();
         let base_ctx = base_tool_ctx.clone();
         let mem_clone = memory.cloned();
+        let bus_clone = swarm_bus.clone();
         let overall_goal = goal.to_string();
+        let (codename, emoji) = codename_for_index(idx);
 
         async move {
             let wt_mgr = WorktreeManager::new(base_ctx.workspace.clone());
@@ -144,7 +156,7 @@ HEDEF:\n{goal}"
                             idx,
                             SwarmWorkerState::Running,
                             Some(wt_info.path.clone()),
-                            format!("İzole worktree üzerinde çalışıyor ({})", wt_info.branch),
+                            format!("{emoji} {codename} · İzole worktree + APFS CoW ({})", wt_info.branch),
                             &base_ctx.event_tx,
                         )
                         .await;
@@ -176,7 +188,7 @@ HEDEF:\n{goal}"
                     idx,
                     SwarmWorkerState::Running,
                     None,
-                    format!("{} görevini yürütüyor", task.role.title_tr()),
+                    format!("{emoji} {codename} · {} görevini yürütüyor", task.role.title_tr()),
                     &base_ctx.event_tx,
                 )
                 .await;
@@ -189,18 +201,29 @@ HEDEF:\n{goal}"
 
             // Forward tool & approval events to TUI without interleaving parallel token deltas
             let worker_event_tx = spawn_swarm_event_forwarder(base_ctx.event_tx.clone());
+            let mut initial_unlocked = HashSet::new();
+            initial_unlocked.insert(ToolCategory::SwarmCoord);
+            initial_unlocked.insert(ToolCategory::TodoConfidence);
+
             let worker_ctx = ToolContext {
                 workspace: target_workspace,
                 sandbox_policy: base_ctx.sandbox_policy,
                 event_tx: worker_event_tx,
                 approved_prefixes: Arc::clone(&base_ctx.approved_prefixes),
+                unlocked_categories: Arc::new(parking_lot::RwLock::new(initial_unlocked)),
+                todo_board: Arc::new(parking_lot::RwLock::new(SteppedTodoBoard::new())),
+                bg_tasks: base_ctx.bg_tasks.clone(),
+                swarm_bus: Some(bus_clone),
+                memory: mem_clone.clone(),
+                agent_codename: codename.to_string(),
+                agent_emoji: emoji.to_string(),
             };
 
             let worker_prompt = format!(
                 "## Üst Sürü Hedefi (Swarm Goal)\n{overall_goal}\n\n\
-## Senin Uzman Görevin ({id} — {title})\n\
+## Senin Uzman Görevin ({emoji} {codename} · {id} — {title})\n\
 {instructions}\n\n\
-Not: Yaprak (leaf) uzman ajansın (Derinlik = 1). Görevini doğrudan tamamla ve yaptığın işlemleri net bir özetle raporla.",
+Not: Yaprak (leaf) uzman ajansın (Derinlik = 1). Sürü koordinasyon araçları (`swarm_broadcast`, `swarm_check_activity`) ve `todo_step` aktiftir. Görevini doğrudan tamamla ve yaptığın işlemleri net bir özetle raporla.",
                 id = task.id,
                 title = task.title,
                 instructions = task.instructions,

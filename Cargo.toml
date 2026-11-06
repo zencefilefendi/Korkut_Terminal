@@ -1,8 +1,8 @@
 [package]
 name = "korkut"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
-description = "Korkut Terminal — Kernel-sandboxed, zero-telemetry Hybrid Daily Shell & Multi-Agent Coding Harness"
+description = "Korkut Terminal v2.0 — Kernel-sandboxed, zero-telemetry Spatial Terminal Multiplexer, Daemon & Multi-Agent Coding Harness"
 license = "MIT"
 
 [[bin]]
@@ -14,12 +14,16 @@ name = "korkut"
 path = "src/lib.rs"
 
 [dependencies]
+anstyle-parse = "1.0"
 anyhow = "1.0"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures-util = "0.3"
 ignore = "0.4"
+libc = "0.2"
+parking_lot = "0.12"
 pulldown-cmark = "0.12"
 ratatui = "0.29"
 regex = "1.11"

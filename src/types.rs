@@ -372,6 +372,7 @@ pub enum UiEvent {
         outcomes: Vec<SwarmTaskOutcome>,
     },
     SystemNotice(String),
+    SchemaDietUpdated(crate::schema_diet::SchemaDietStats),
     SelfBuildOutput(String),
     SelfBuildReadyToReload {
         binary_path: PathBuf,

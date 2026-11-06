@@ -1,10 +1,12 @@
 use crate::config::KorkutConfig;
+use crate::gates::{AutoPokeGuard, assess_hill_climbability};
 use crate::indexer::build_repo_map;
 use crate::memory::MemoryStore;
 use crate::providers::{LlmResponse, ProviderClient};
 use crate::router::SmartRouter;
-use crate::tools::{ToolContext, builtin_tool_specs, execute_tool_call};
-use crate::types::{AgentRole, ChatMessage, MemoryEntry, MessageRole, TokenUsage};
+use crate::schema_diet::select_tools_for_turn;
+use crate::tools::{ToolContext, execute_tool_call};
+use crate::types::{AgentRole, ChatMessage, MemoryEntry, MessageRole, TokenUsage, UiEvent};
 use anyhow::Result;
 use std::path::Path;
 
@@ -125,13 +127,21 @@ pub async fn run_agent_turn(
         format_memories_snippet(&entries)
     });
 
-    // 3. Inject or dynamically refresh the leading System message
-    let sys_prompt = system_prompt_for_role(
+    // 3. Inject or dynamically refresh the leading System message + Hill-Climbability Gate
+    let hill = assess_hill_climbability(user_prompt);
+    let mut sys_prompt = system_prompt_for_role(
         role,
         &tool_ctx.workspace,
         repo_map_snippet.as_deref(),
         memories_snippet.as_deref(),
     );
+    sys_prompt.push_str(&format!(
+        "\n\n## Dinamik Araç Şema Diyeti ve Kalite Kapıları\n\
+         - Uzman Araçlar: Çekirdek araçlar dışında `todo`, `bg`, `memory`, `swarm`, `visual`, `dir` kategorilerine ihtiyaç duyduğunda `activate_tools` aracını çağırarak şemalarını anında açabilirsin.\n\
+         - Güven Basamağı (`todo_step`): Bir görevi `completed` işaretlemek için en az %80 güven ve somut test/komut doğrulama kanıtı (`evidence`) zorunludur.\n\
+         - Hedef Netlik Analizi: {}",
+        hill.summary_tr
+    ));
     if history
         .first()
         .is_some_and(|m| m.role == MessageRole::System)
@@ -146,21 +156,39 @@ pub async fn run_agent_turn(
         history.push(ChatMessage::user(user_prompt));
     }
 
-    // 5. Select tools (Scout and Sentinel run strictly read-only by default) and route model
+    // 5. Select model and initialize Auto-Poke persistence guard
     let read_only = matches!(role, AgentRole::Scout | AgentRole::Sentinel);
-    let tools = builtin_tool_specs(read_only);
     let selected_model = SmartRouter::select_model(config, user_prompt, role);
+    let mut auto_poke = AutoPokeGuard::new(2);
 
     let mut aggregated_usage = TokenUsage::default();
 
-    // 6. Execute bounded ReAct tool-calling loop
+    // 6. Execute bounded ReAct tool-calling loop with lazy Schema Diet & SwarmBus inbox
     for _iteration in 0..MAX_REACT_ITERATIONS {
+        if let Some(bus) = &tool_ctx.swarm_bus {
+            let notices = bus.drain_inbox_notices_tr(&tool_ctx.agent_codename);
+            if !notices.is_empty() {
+                history.push(ChatMessage::user(format!(
+                    "[Sürü Koordinasyon Bildirimi]\n{}",
+                    notices.join("\n")
+                )));
+            }
+        }
+
+        let diet_plan = {
+            let unlocked = tool_ctx.unlocked_categories.read();
+            select_tools_for_turn(user_prompt, read_only, &unlocked)
+        };
+        if let Some(tx) = &tool_ctx.event_tx {
+            let _ = tx.send(UiEvent::SchemaDietUpdated(diet_plan.stats.clone()));
+        }
+
         let step_resp = client
             .complete_streaming(
                 config,
                 &selected_model,
                 history,
-                &tools,
+                &diet_plan.specs,
                 tool_ctx.event_tx.clone(),
             )
             .await?;
@@ -168,6 +196,22 @@ pub async fn run_agent_turn(
         accumulate_usage(&mut aggregated_usage, &step_resp.usage);
 
         if step_resp.tool_calls.is_empty() {
+            let maybe_poke = {
+                let board = tool_ctx.todo_board.read();
+                auto_poke.check_premature_exit(&board, false)
+            };
+            if let Some(poke_msg) = maybe_poke {
+                if let Some(tx) = &tool_ctx.event_tx {
+                    let _ = tx.send(UiEvent::SystemNotice(poke_msg.clone()));
+                }
+                history.push(ChatMessage::assistant(
+                    step_resp.content.clone(),
+                    Vec::new(),
+                ));
+                history.push(ChatMessage::user(poke_msg));
+                continue;
+            }
+
             history.push(ChatMessage::assistant(
                 step_resp.content.clone(),
                 Vec::new(),

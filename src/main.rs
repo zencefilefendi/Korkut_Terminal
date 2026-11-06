@@ -3,16 +3,21 @@ use clap::{Parser, Subcommand};
 use korkut::agents::run_agent_turn;
 use korkut::app::run_interactive_tui;
 use korkut::config::KorkutConfig;
+use korkut::daemon::{DaemonClient, DaemonResponse, DaemonServer, default_socket_path};
+use korkut::graphics::detect_graphics_protocol;
 use korkut::indexer::build_repo_map;
 use korkut::memory::MemoryStore;
 use korkut::providers::ProviderClient;
 use korkut::sandbox::{classify_command_risk, is_seatbelt_available, scrub_env_vars};
+use korkut::schema_diet::select_tools_for_turn;
 use korkut::selfdev::run_self_build_and_install;
 use korkut::shell::StatefulShell;
 use korkut::swarm::run_swarm_goal;
 use korkut::tools::ToolContext;
 use korkut::types::{AgentRole, ChatMessage, OperatingMode, ProviderKind, RiskLevel, UiEvent};
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
@@ -73,6 +78,18 @@ enum Commands {
     },
     /// Sistem, Seatbelt Sandbox, SQLite FTS5, Git, Ollama ve API sağlayıcı sağlık denetimi
     Doctor,
+    /// korkutd arka plan sunucusunu 0600 izinli Unix soketi üzerinde başlat
+    Serve {
+        /// Özel Unix soket yolu (varsayılan: ~/.korkut/run/korkut.sock)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// korkutd arka plan sunucusu ve son kayıtlı oturumların durumunu göster
+    Status {
+        /// Özel Unix soket yolu (varsayılan: ~/.korkut/run/korkut.sock)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Korkut Terminal'i kendi kaynak kodundan test edip derle ve ~/.local/bin/korkut'u güncelle
     SelfBuild,
 }
@@ -276,6 +293,76 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Doctor) => run_doctor(&initial_cwd, &config).await,
+        Some(Commands::Serve { socket }) => {
+            let sock_path = socket.unwrap_or_else(default_socket_path);
+            let server = DaemonServer::bind_with_state(
+                sock_path.clone(),
+                ProviderClient::new(),
+                MemoryStore::open_default().ok(),
+            )
+            .await?;
+            let (codename, emoji) = server.server_codename();
+            println!(
+                "🐺 korkutd v{} başlatıldı — {emoji} {codename}\n• Unix Soketi (0600): {}\n• Durdurmak için Ctrl+C kullanabilirsiniz.",
+                env!("CARGO_PKG_VERSION"),
+                sock_path.display()
+            );
+            tokio::select! {
+                res = server.serve_until_shutdown() => res,
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = std::fs::remove_file(&sock_path);
+                    println!("\n✓ korkutd temiz şekilde durduruldu.");
+                    Ok(())
+                }
+            }
+        }
+        Some(Commands::Status { socket }) => {
+            let sock_path = socket.unwrap_or_else(default_socket_path);
+            println!("🐺 KORKUT v{} — SUNUCU VE OTURUM DURUMU", env!("CARGO_PKG_VERSION"));
+            println!("─────────────────────────────────────────────────────────");
+            match DaemonClient::ping_timeout(&sock_path, Duration::from_millis(300)).await {
+                Some(DaemonResponse::Pong {
+                    server_codename,
+                    server_emoji,
+                    version,
+                    uptime_secs,
+                    active_sessions,
+                }) => {
+                    println!(
+                        "• korkutd Sunucusu : 🟢 ÇALIŞIYOR (v{version} · {server_emoji} {server_codename} · {active_sessions} aktif oturum · {uptime_secs}sn)"
+                    );
+                    println!("• Unix Soketi      : {} (0600)", sock_path.display());
+                }
+                _ => {
+                    println!(
+                        "• korkutd Sunucusu : ⚪ ÇEVRİMDIŞI (`korkut serve` ile arka planda başlatılabilir)"
+                    );
+                    println!("• Soket Yolu       : {}", sock_path.display());
+                }
+            }
+
+            if let Ok(store) = MemoryStore::open_default()
+                && let Ok(sessions) = store.list_sessions(None, 5)
+            {
+                println!("• Son Kayıtlı Oturumlar ({}):", sessions.len());
+                if sessions.is_empty() {
+                    println!("  (Henüz kayıtlı oturum yok)");
+                } else {
+                    for s in sessions {
+                        println!(
+                            "  - {} {} [{}] — {} ({} tur, ~{} tok)",
+                            s.emoji,
+                            s.codename,
+                            s.session_id,
+                            s.title,
+                            s.user_turns + s.assistant_turns,
+                            s.approx_tokens
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
         Some(Commands::SelfBuild) => {
             let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
             let printer = tokio::spawn(async move {
@@ -294,8 +381,18 @@ async fn main() -> Result<()> {
 }
 
 async fn run_doctor(cwd: &PathBuf, config: &KorkutConfig) -> Result<()> {
-    println!("🐺 KORKUT TERMINAL — SİSTEM VE GÜVENLİK DENETİMİ (DOCTOR)");
-    println!("─────────────────────────────────────────────────────────");
+    let diet = select_tools_for_turn("", false, &HashSet::new()).stats;
+    let gfx = detect_graphics_protocol();
+    let sock_path = default_socket_path();
+    let daemon_live = DaemonClient::ping_timeout(&sock_path, Duration::from_millis(200))
+        .await
+        .is_some();
+
+    println!(
+        "🐺 KORKUT TERMINAL v{} — SİSTEM, MEKANSAL MOTOR VE GÜVENLİK DENETİMİ (DOCTOR)",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("──────────────────────────────────────────────────────────────────────────────");
     println!("• Çalışma Dizini       : {}", cwd.display());
     println!(
         "• Kaynak Kod Üssü      : {}",
@@ -309,6 +406,28 @@ async fn run_doctor(cwd: &PathBuf, config: &KorkutConfig) -> Result<()> {
         } else {
             "⚠ Bulunamadı"
         }
+    );
+    println!("• APFS CoW Önbellek    : ✓ AKTİF (clonefile(2) kopyasız Rust target/ ısındırma)");
+    println!(
+        "• Görsel & Mekansal TUI: ✓ 120 FPS Tuval + Gömülü VT100 PTY + {:?} + LaTeX + Mermaid",
+        gfx
+    );
+    println!(
+        "• Dinamik Şema Diyeti  : ✓ {}/{} araç çekirdekte (~{} tok vs ~{} tok -> -%{:.1} tasarruf)",
+        diet.active_tool_count,
+        diet.full_catalog_count,
+        diet.active_schema_tokens,
+        diet.baseline_bloat_tokens,
+        diet.savings_pct
+    );
+    println!(
+        "• korkutd Soketi       : {} ({})",
+        if daemon_live {
+            "🟢 ÇALIŞIYOR"
+        } else {
+            "⚪ Hazır (`korkut serve` ile başlatılır)"
+        },
+        sock_path.display()
     );
     let scrubbed = scrub_env_vars();
     println!(

@@ -1,4 +1,5 @@
 use crate::config::KorkutConfig;
+use crate::gates::{QuotaFailoverRouter, is_quota_or_rate_limit_error};
 use crate::router::SmartRouter;
 use crate::types::{
     ChatMessage, MessageRole, ProviderKind, TokenUsage, ToolCall, ToolSpec, UiEvent,
@@ -7,7 +8,7 @@ use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
@@ -34,7 +35,7 @@ impl ProviderClient {
     pub fn new() -> Self {
         // Zero telemetry headers, zero external analytics, pure rustls TLS
         let http = reqwest::Client::builder()
-            .user_agent("korkut-terminal/0.1.0")
+            .user_agent("korkut-terminal/2.0.0")
             .connect_timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_default();
@@ -65,7 +66,8 @@ impl ProviderClient {
         parse_ollama_tags_json(&body)
     }
 
-    /// Unified streaming + tool-calling completion across OpenRouter, Anthropic, OpenAI, Gemini, and Ollama.
+    /// Unified streaming + tool-calling completion across OpenRouter, Anthropic, OpenAI, Gemini, and Ollama
+    /// with automatic multi-account / multi-provider Quota Failover (`QuotaFailoverRouter`).
     pub async fn complete_streaming(
         &self,
         config: &KorkutConfig,
@@ -89,6 +91,95 @@ impl ProviderClient {
             },
         };
 
+        match self
+            .complete_streaming_single(
+                provider,
+                &api_key,
+                config,
+                model,
+                messages,
+                tools,
+                event_tx.clone(),
+                true,
+            )
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(primary_err) => {
+                let mut last_err_str = primary_err.to_string();
+                if is_quota_or_rate_limit_error(&last_err_str) {
+                    let mut router = QuotaFailoverRouter::from_config(config);
+                    let mut prev_label = provider.as_str().to_string();
+
+                    while let Some(next_slot) =
+                        router.report_failure_and_failover(&last_err_str, Instant::now())
+                    {
+                        let chosen_model = if next_slot.provider == ProviderKind::Ollama {
+                            let local_models =
+                                self.probe_ollama_models(&config.ollama_base_url).await;
+                            if local_models.is_empty() {
+                                break;
+                            }
+                            if local_models.iter().any(|m| m == &next_slot.model) {
+                                next_slot.model.clone()
+                            } else {
+                                local_models[0].clone()
+                            }
+                        } else {
+                            next_slot.model.clone()
+                        };
+
+                        emit_event(
+                            &event_tx,
+                            UiEvent::SystemNotice(format!(
+                                "⚡ Kota Devretme (Account Router): `{prev_label}` kotası/hız sınırı doldu -> `{}` (`{chosen_model}`) yuvasına otomatik geçiliyor.",
+                                next_slot.label
+                            )),
+                        );
+
+                        match self
+                            .complete_streaming_single(
+                                next_slot.provider,
+                                &next_slot.api_key,
+                                config,
+                                &chosen_model,
+                                messages,
+                                tools,
+                                event_tx.clone(),
+                                true,
+                            )
+                            .await
+                        {
+                            Ok(fallback_resp) => return Ok(fallback_resp),
+                            Err(next_err) => {
+                                prev_label = next_slot.label.clone();
+                                last_err_str = next_err.to_string();
+                                if !is_quota_or_rate_limit_error(&last_err_str) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                emit_event(&event_tx, UiEvent::StreamError(last_err_str.clone()));
+                Err(anyhow!(last_err_str))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_streaming_single(
+        &self,
+        provider: ProviderKind,
+        api_key: &str,
+        config: &KorkutConfig,
+        model: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        event_tx: Option<UnboundedSender<UiEvent>>,
+        defer_prestream_error_event: bool,
+    ) -> Result<LlmResponse> {
         let request_builder = match provider {
             ProviderKind::OpenRouter => {
                 let body = build_openai_request(model, messages, tools, true);
@@ -115,7 +206,7 @@ impl ProviderClient {
                 let body = build_anthropic_request(model, messages, tools);
                 self.http
                     .post("https://api.anthropic.com/v1/messages")
-                    .header("x-api-key", &api_key)
+                    .header("x-api-key", api_key)
                     .header("anthropic-version", "2023-06-01")
                     .header("content-type", "application/json")
                     .json(&body)
@@ -144,8 +235,10 @@ impl ProviderClient {
         let resp = match request_builder.send().await {
             Ok(r) => r,
             Err(err) => {
-                let msg = format_transport_error(provider, config, model, &err, &api_key);
-                emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+                let msg = format_transport_error(provider, config, model, &err, api_key);
+                if !defer_prestream_error_event {
+                    emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+                }
                 return Err(anyhow!(msg));
             }
         };
@@ -153,7 +246,7 @@ impl ProviderClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let raw_err = resp.text().await.unwrap_or_default();
-            let scrubbed = scrub_secret(&raw_err, &api_key);
+            let scrubbed = scrub_secret(&raw_err, api_key);
             let snippet: String = scrubbed.chars().take(500).collect();
             let msg = format!(
                 "[{}] HTTP {} hatası / API error ({model}): {}",
@@ -165,7 +258,9 @@ impl ProviderClient {
                     snippet.trim()
                 }
             );
-            emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+            if !defer_prestream_error_event {
+                emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+            }
             return Err(anyhow!(msg));
         }
 
@@ -182,9 +277,11 @@ impl ProviderClient {
                             "[{}] Akış kesildi / Stream interrupted: {err}",
                             provider.as_str()
                         ),
-                        &api_key,
+                        api_key,
                     );
-                    emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+                    if !defer_prestream_error_event {
+                        emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+                    }
                     return Err(anyhow!(msg));
                 }
             };
@@ -195,8 +292,10 @@ impl ProviderClient {
                 let line = String::from_utf8_lossy(&line_bytes);
                 let trimmed_line = line.trim_end_matches(['\r', '\n']);
                 if let Err(e) = parser.feed_line(trimmed_line, &event_tx) {
-                    let msg = scrub_secret(&e.to_string(), &api_key);
-                    emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+                    let msg = scrub_secret(&e.to_string(), api_key);
+                    if !defer_prestream_error_event {
+                        emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+                    }
                     return Err(anyhow!(msg));
                 }
             }
@@ -209,8 +308,10 @@ impl ProviderClient {
             if !trimmed_line.trim().is_empty()
                 && let Err(e) = parser.feed_line(trimmed_line, &event_tx)
             {
-                let msg = scrub_secret(&e.to_string(), &api_key);
-                emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+                let msg = scrub_secret(&e.to_string(), api_key);
+                if !defer_prestream_error_event {
+                    emit_event(&event_tx, UiEvent::StreamError(msg.clone()));
+                }
                 return Err(anyhow!(msg));
             }
         }

@@ -1,11 +1,17 @@
 use crate::app::{AppState, InspectorTab, TimelineEntry, mask_sensitive_command};
-use crate::markdown::{render_diff_lines, render_markdown_lines};
-use crate::types::{AgentRole, OperatingMode, ProviderKind, SandboxPolicy, SwarmWorkerState};
+use crate::gates::CacheState;
+use crate::graphics::render_torus_idle_frame;
+use crate::markdown::{render_collapsible_diff_lines, render_diff_lines, render_markdown_lines};
+use crate::spatial::SpatialPaneKind;
+use crate::types::{
+    AgentRole, MessageRole, OperatingMode, ProviderKind, SandboxPolicy, SwarmWorkerState,
+};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 const BG_CANVAS: Color = Color::Rgb(11, 15, 23);
@@ -53,24 +59,46 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
 
     draw_header_bar(frame, app, vertical[0]);
 
-    let show_sidebar = app.show_inspector && vertical[1].width >= 92;
-    if show_sidebar {
-        let main_split = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
-            .split(vertical[1]);
-        draw_timeline_pane(frame, app, main_split[0]);
-        draw_inspector_pane(frame, app, main_split[1]);
+    let mut pty_claimed_cursor = false;
+    if app.spatial.is_overview() {
+        draw_spatial_overview(frame, app, vertical[1]);
+    } else if app.spatial.is_multi_column_active() {
+        pty_claimed_cursor = draw_spatial_strip(frame, app, vertical[1]);
     } else {
-        draw_timeline_pane(frame, app, vertical[1]);
+        let show_sidebar = app.show_inspector && vertical[1].width >= 92;
+        if show_sidebar {
+            let main_split = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
+                .split(vertical[1]);
+            draw_timeline_pane(frame, app, main_split[0], true);
+            draw_inspector_pane(frame, app, main_split[1]);
+        } else {
+            draw_timeline_pane(frame, app, vertical[1], true);
+        }
     }
 
-    draw_input_box(frame, app, vertical[2]);
+    draw_input_box(
+        frame,
+        app,
+        vertical[2],
+        !pty_claimed_cursor && app.resume_modal.is_none(),
+    );
     draw_footer_strip(frame, app, vertical[3]);
 
+    // Floating Zen info cards (`Alt+I` / `F4` / `/zen`)
+    if app.show_zen_widgets && vertical[1].width >= 36 && vertical[1].height >= 8 {
+        draw_zen_widgets_overlay(frame, app, vertical[1]);
+    }
+
     // Floating slash-command autocomplete menu directly above input composer
-    if app.approval_queue.is_empty() {
+    if app.approval_queue.is_empty() && app.resume_modal.is_none() {
         draw_slash_popup(frame, app, vertical[2], area);
+    }
+
+    // Two-column interactive `/resume` session picker modal (`Alt+R` / `/resume`)
+    if app.resume_modal.is_some() {
+        draw_resume_modal(frame, app, area);
     }
 
     // High-contrast centered Human Security Approval Modal overlay
@@ -115,10 +143,18 @@ fn draw_header_bar(frame: &mut Frame, app: &AppState, area: Rect) {
 
     let mut row1 = vec![
         Span::styled(
-            " 🐺 KORKUT ",
+            " 🐺 KORKUT v2 ",
             Style::default()
                 .fg(Color::Rgb(15, 20, 31))
                 .bg(ACCENT_GOLD)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!(" {} {} ", app.session_emoji, app.session_codename),
+            Style::default()
+                .fg(FG_PRIMARY)
+                .bg(Color::Rgb(28, 38, 56))
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
@@ -159,6 +195,28 @@ fn draw_header_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         ),
     ]);
 
+    if app.spatial.is_multi_column_active() {
+        let ws = app.spatial.active_workspace();
+        let badge = if app.spatial.is_overview() {
+            format!(" 🗺 Kuş Bakışı ({} sütun) ", app.spatial.total_columns())
+        } else {
+            format!(
+                " ⊞ {} [{}/{}] ",
+                ws.name,
+                ws.focused_idx + 1,
+                ws.columns.len().max(1)
+            )
+        };
+        row1.push(Span::styled(" │ ", Style::default().fg(BORDER_SUBTLE)));
+        row1.push(Span::styled(
+            badge,
+            Style::default()
+                .fg(Color::Rgb(11, 15, 23))
+                .bg(ACCENT_VIOLET)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if area.height == 1 {
         row1.extend([
             Span::styled(" │ ", Style::default().fg(BORDER_SUBTLE)),
@@ -179,6 +237,24 @@ fn draw_header_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         return;
     }
 
+    let (cache_label, cache_color) = match app.prompt_cache.state(app.config.active_provider) {
+        CacheState::Empty => ("Önbellek:—".to_string(), FG_DIM),
+        CacheState::Warm { remaining_secs, .. } => {
+            (format!("🔥Önbellek:{}sn", remaining_secs), ACCENT_EMERALD)
+        }
+        CacheState::ExpiringSoon { remaining_secs, .. } => {
+            (format!("⏳Önbellek:{}sn", remaining_secs), ACCENT_GOLD)
+        }
+        CacheState::Cold { .. } => ("🧊Önbellek:Soğuk".to_string(), ACCENT_CORAL),
+    };
+
+    let bg_running = app.bg_tasks.active_count();
+    let bg_tag = if bg_running > 0 {
+        format!(" │ ⚙Bg:{bg_running}")
+    } else {
+        String::new()
+    };
+
     let row2 = vec![
         Span::styled(" Model: ", Style::default().fg(FG_MUTED)),
         Span::styled(
@@ -192,11 +268,21 @@ fn draw_header_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         ),
         Span::styled(" │ ", Style::default().fg(BORDER_SUBTLE)),
         Span::styled(
+            format!("⚡-%{:.0} şema", app.last_schema_diet.savings_pct),
+            Style::default()
+                .fg(ACCENT_EMERALD)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │ ", Style::default().fg(BORDER_SUBTLE)),
+        Span::styled(cache_label, Style::default().fg(cache_color)),
+        Span::styled(" │ ", Style::default().fg(BORDER_SUBTLE)),
+        Span::styled(
             format!(
-                "${:.4} ({}↓/{}↑ tok)",
+                "${:.4} ({}↓/{}↑){}",
                 app.total_usage.estimated_cost_usd,
                 app.total_usage.input_tokens,
-                app.total_usage.output_tokens
+                app.total_usage.output_tokens,
+                bg_tag
             ),
             Style::default().fg(ACCENT_GOLD),
         ),
@@ -209,7 +295,7 @@ fn draw_header_bar(frame: &mut Frame, app: &AppState, area: Rect) {
         ),
         Span::styled(" │ ", Style::default().fg(BORDER_SUBTLE)),
         Span::styled(
-            "Tab:Mod  Ctrl+B:Panel  F2:Sekme  Ctrl+A:Rol  Ctrl+F:Doktor",
+            "Alt+;:PTY  Alt+O:Tuval  Alt+I:Zen  Alt+R:Oturum  Ctrl+F:Doktor",
             Style::default().fg(FG_DIM),
         ),
     ];
@@ -219,14 +305,17 @@ fn draw_header_bar(frame: &mut Frame, app: &AppState, area: Rect) {
     frame.render_widget(header, area);
 }
 
-fn draw_timeline_pane(frame: &mut Frame, app: &mut AppState, area: Rect) {
+fn draw_timeline_pane(frame: &mut Frame, app: &mut AppState, area: Rect, is_focused: bool) {
     let accent = mode_accent(app.mode);
-    let mut title_spans = vec![
-        Span::styled(
-            " ◈ ZAMAN TÜNELİ & ETKİLEŞİMLİ KABUK ",
-            Style::default().fg(accent).add_modifier(Modifier::BOLD),
-        ),
-    ];
+    let border_col = if is_focused && app.spatial.is_multi_column_active() {
+        ACCENT_GOLD
+    } else {
+        BORDER_SUBTLE
+    };
+    let mut title_spans = vec![Span::styled(
+        " ◈ ZAMAN TÜNELİ & ETKİLEŞİMLİ KABUK ",
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    )];
 
     if app.scroll_from_bottom > 0 {
         title_spans.push(Span::styled(
@@ -242,7 +331,7 @@ fn draw_timeline_pane(frame: &mut Frame, app: &mut AppState, area: Rect) {
         .title(Line::from(title_spans))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER_SUBTLE))
+        .border_style(Style::default().fg(border_col))
         .style(Style::default().bg(BG_CANVAS));
 
     let inner = block.inner(area);
@@ -254,9 +343,20 @@ fn draw_timeline_pane(frame: &mut Frame, app: &mut AppState, area: Rect) {
 
     let content_width = inner.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let torus_time_opt = if app.show_idle_torus && app.timeline.len() <= 1 && !app.is_busy() {
+        Some(app.started_at.elapsed().as_secs_f64())
+    } else {
+        None
+    };
 
     for entry in &app.timeline {
-        render_timeline_entry(entry, content_width, &mut lines);
+        render_timeline_entry(
+            entry,
+            content_width,
+            app.diffs_collapsed,
+            torus_time_opt,
+            &mut lines,
+        );
     }
 
     // Live reasoning + streaming markdown card while an AI turn is in flight
@@ -338,11 +438,13 @@ fn draw_timeline_pane(frame: &mut Frame, app: &mut AppState, area: Rect) {
 fn render_timeline_entry(
     entry: &TimelineEntry,
     width: usize,
+    diffs_collapsed: bool,
+    torus_time_opt: Option<f64>,
     out: &mut Vec<Line<'static>>,
 ) {
     match entry {
         TimelineEntry::WelcomeBanner => {
-            let rule_w = width.saturating_sub(4).min(68).max(20);
+            let rule_w = width.saturating_sub(4).min(72).max(20);
             out.push(Line::from(vec![Span::styled(
                 format!("╭{}╮", "─".repeat(rule_w)),
                 Style::default().fg(ACCENT_GOLD),
@@ -350,13 +452,13 @@ fn render_timeline_entry(
             out.push(Line::from(vec![
                 Span::styled("│ ", Style::default().fg(ACCENT_GOLD)),
                 Span::styled(
-                    "🐺 KORKUT TERMİNAL",
+                    "🐺 KORKUT TERMİNAL v2.0",
                     Style::default()
                         .fg(ACCENT_GOLD)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    " — Çekirdek Korumalı Günlük Kabuk & Çoklu Ajan Üssü",
+                    " — 120 FPS Mekansal Kabuk, Gömülü PTY & Çoklu Ajan Üssü",
                     Style::default().fg(FG_PRIMARY),
                 ),
             ]));
@@ -364,12 +466,25 @@ fn render_timeline_entry(
                 format!("╰{}╯", "─".repeat(rule_w)),
                 Style::default().fg(ACCENT_GOLD),
             )]));
+
+            if let Some(t_secs) = torus_time_opt
+                && width >= 38
+            {
+                let torus_w = width.min(48);
+                let torus_lines = render_torus_idle_frame(t_secs, torus_w, 8);
+                for mut tl in torus_lines {
+                    tl.spans.insert(0, Span::raw("  "));
+                    out.push(tl);
+                }
+            }
+
             let shortcuts = [
                 ("Tab / Ctrl+T", "Mod değiştir: [TERMİNAL $] ⇄ [AJAN ⚡] ⇄ [SWARM 🐝]"),
-                ("Doğrudan Kabuk", "`cd`, `git`, `cargo`, `vim`, `ssh`, `htop` anında çalışır (`!komut` her modda)"),
-                ("Ctrl+F (/fix)", "Son hatalı kabuk komutunu AI Doktor ile anında teşhis et ve çöz"),
-                ("Ctrl+B / F2", "Sağ Denetçi Panelini aç-kapat / Ajan·Harita·Hafıza·Sistem sekmeleri"),
-                ("/key · /reload", "API anahtarını kaydet (`0600`), `/self-build` + sıfır kesintili `execvp` yenile"),
+                ("Alt+; / F5", "120 FPS Mekansal şeritte canlı gömülü PTY terminali aç (`Alt+H/L` odak)"),
+                ("Alt+O / F3", "2B Kuş Bakışı Mekansal Tuval (Overview) · `Alt+1..4` sütun genişliği"),
+                ("Alt+I · Alt+R", "Yüzen Zen kartları (`F4`) · İki sütunlu canlı `/resume` seçici (`Alt+R`)"),
+                ("Ctrl+F (/fix)", "Son hatalı kabuk komutunu veya odaklı PTY çıktısını AI Doktor ile çöz"),
+                ("/self-build", "APFS CoW hızıyla derle + `/reload` ile sıfır kesintili `execvp` yenile"),
             ];
             for (k, desc) in shortcuts {
                 out.push(Line::from(vec![
@@ -380,7 +495,10 @@ fn render_timeline_entry(
                             .fg(ACCENT_EMERALD)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!(" {}", clip_width(desc, width.saturating_sub(20))), Style::default().fg(FG_MUTED)),
+                    Span::styled(
+                        format!(" {}", clip_width(desc, width.saturating_sub(20))),
+                        Style::default().fg(FG_MUTED),
+                    ),
                 ]));
             }
             out.push(Line::raw(""));
@@ -583,23 +701,18 @@ fn render_timeline_entry(
             }
 
             if let Some(diff) = diff_preview.as_deref().filter(|d| !d.trim().is_empty()) {
-                let diff_lines = render_diff_lines(diff);
-                let total_d = diff_lines.len();
-                for mut dl in diff_lines.into_iter().take(32) {
+                let rail_lines = render_collapsible_diff_lines(
+                    diff,
+                    width.saturating_sub(4),
+                    diffs_collapsed,
+                    10,
+                );
+                for mut dl in rail_lines {
                     dl.spans.insert(
                         0,
                         Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
                     );
                     out.push(dl);
-                }
-                if total_d > 32 {
-                    out.push(Line::from(vec![
-                        Span::styled("  │ ", Style::default().fg(BORDER_SUBTLE)),
-                        Span::styled(
-                            format!("… (+{} diff satırı)", total_d - 32),
-                            Style::default().fg(FG_DIM),
-                        ),
-                    ]));
                 }
             }
 
@@ -723,7 +836,12 @@ fn render_timeline_entry(
                 ),
                 Span::styled(format!(" {title}"), Style::default().fg(FG_PRIMARY)),
             ]));
-            out.extend(render_diff_lines(diff));
+            out.extend(render_collapsible_diff_lines(
+                diff,
+                width.saturating_sub(2),
+                diffs_collapsed,
+                14,
+            ));
             out.push(Line::raw(""));
         }
         TimelineEntry::Notice { is_error, text } => {
@@ -1054,13 +1172,618 @@ fn draw_inspector_pane(frame: &mut Frame, app: &AppState, area: Rect) {
     frame.render_widget(p, inner);
 }
 
-fn draw_input_box(frame: &mut Frame, app: &AppState, area: Rect) {
+fn draw_spatial_strip(frame: &mut Frame, app: &mut AppState, area: Rect) -> bool {
+    let slices = app.spatial.compute_strip_layout(area);
+    if slices.is_empty() {
+        let block = Block::default()
+            .title(Line::from(vec![Span::styled(
+                format!(
+                    " ⊞ {} — Sütun Yok (`Alt+;` yeni PTY · `Alt+K` Ana Üs) ",
+                    app.spatial.active_workspace().name
+                ),
+                Style::default()
+                    .fg(ACCENT_GOLD)
+                    .add_modifier(Modifier::BOLD),
+            )]))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(BORDER_SUBTLE))
+            .style(Style::default().bg(BG_CANVAS));
+        frame.render_widget(block, area);
+        return false;
+    }
+
+    let mut pty_claimed_cursor = false;
+
+    for slice in slices {
+        let Some((col_kind, col_width, col_status)) = app
+            .spatial
+            .active_workspace()
+            .columns
+            .get(slice.col_idx)
+            .map(|c| (c.kind.clone(), c.width, c.status_line.clone()))
+        else {
+            continue;
+        };
+
+        match col_kind {
+            SpatialPaneKind::PrimarySession => {
+                draw_timeline_pane(frame, app, slice.rect, slice.is_focused);
+            }
+            SpatialPaneKind::PtyColumn {
+                pane_id,
+                title,
+                ..
+            } => {
+                let border_col = if slice.is_focused {
+                    ACCENT_GOLD
+                } else {
+                    BORDER_SUBTLE
+                };
+                let left_arrow = if slice.clipped_left { "◀ " } else { "" };
+                let right_arrow = if slice.clipped_right { " ▶" } else { "" };
+                let mut alive = false;
+                if let Some(pty) = app.pty_panes.get_mut(&pane_id) {
+                    alive = pty.is_alive();
+                }
+                let state_tag = if alive { "CANLI" } else { "SONLANDI" };
+
+                let block = Block::default()
+                    .title(Line::from(vec![
+                        Span::styled(
+                            format!(" {left_arrow}$ {title} [{}] ", col_width.label()),
+                            Style::default()
+                                .fg(if slice.is_focused {
+                                    ACCENT_EMERALD
+                                } else {
+                                    FG_MUTED
+                                })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("({state_tag}){right_arrow} "),
+                            Style::default().fg(if alive { ACCENT_CYAN } else { ACCENT_CORAL }),
+                        ),
+                    ]))
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(border_col))
+                    .style(Style::default().bg(BG_CANVAS));
+
+                let inner = block.inner(slice.rect);
+                frame.render_widget(block, slice.rect);
+
+                if inner.width >= 4
+                    && inner.height >= 2
+                    && let Some(pty) = app.pty_panes.get_mut(&pane_id)
+                {
+                    if pty.screen().size() != (inner.width, inner.height) {
+                        let _ = pty.resize(inner.width, inner.height);
+                    }
+                    let _ = pty.poll_output();
+                    let pty_lines = pty.screen().render_lines(0);
+                    frame.render_widget(
+                        Paragraph::new(pty_lines).style(Style::default().bg(BG_CANVAS)),
+                        inner,
+                    );
+
+                    if slice.is_focused
+                        && alive
+                        && app.input.is_empty()
+                        && app.approval_queue.is_empty()
+                        && app.resume_modal.is_none()
+                    {
+                        let (cx, cy) = pty.screen().cursor_pos();
+                        let abs_x = inner
+                            .x
+                            .saturating_add(cx)
+                            .min(inner.x + inner.width.saturating_sub(1));
+                        let abs_y = inner
+                            .y
+                            .saturating_add(cy)
+                            .min(inner.y + inner.height.saturating_sub(1));
+                        frame.set_cursor_position(Position::new(abs_x, abs_y));
+                        pty_claimed_cursor = true;
+                    }
+                }
+            }
+            SpatialPaneKind::AgentColumn {
+                codename,
+                emoji,
+                role,
+                ..
+            } => {
+                let border_col = if slice.is_focused {
+                    ACCENT_GOLD
+                } else {
+                    BORDER_SUBTLE
+                };
+                let block = Block::default()
+                    .title(Line::from(vec![Span::styled(
+                        format!(
+                            " {emoji} {codename} · {} [{}] ",
+                            role.title_tr(),
+                            col_width.label()
+                        ),
+                        Style::default()
+                            .fg(ACCENT_CYAN)
+                            .add_modifier(Modifier::BOLD),
+                    )]))
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(border_col))
+                    .style(Style::default().bg(BG_PANEL));
+
+                let inner = block.inner(slice.rect);
+                frame.render_widget(block, slice.rect);
+
+                if inner.width >= 8 && inner.height >= 2 {
+                    let mut lines = vec![
+                        Line::from(vec![
+                            Span::styled("Durum: ", Style::default().fg(FG_MUTED)),
+                            Span::styled(col_status, Style::default().fg(ACCENT_EMERALD)),
+                        ]),
+                        Line::raw(""),
+                    ];
+                    let board_lines = app.todo_board.read().render_card_lines();
+                    for bl in board_lines {
+                        lines.push(Line::from(Span::styled(
+                            clip_width(&bl, inner.width.saturating_sub(2) as usize),
+                            Style::default().fg(FG_PRIMARY),
+                        )));
+                    }
+                    lines.push(Line::raw(""));
+                    lines.push(Line::from(Span::styled(
+                        "`Alt+H/L`: Odak  ·  `Alt+1..4`: Boyut  ·  `Alt+W`: Kapat",
+                        Style::default().fg(FG_DIM),
+                    )));
+                    frame.render_widget(Paragraph::new(lines), inner);
+                }
+            }
+        }
+    }
+
+    pty_claimed_cursor
+}
+
+fn draw_spatial_overview(frame: &mut Frame, app: &AppState, area: Rect) {
+    let outer = Block::default()
+        .title(Line::from(vec![
+            Span::styled(
+                " 🗺 2B KUŞ BAKIŞI MEKANSAL TUVAL ",
+                Style::default()
+                    .fg(Color::Rgb(11, 15, 23))
+                    .bg(ACCENT_GOLD)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " (←/→ Sütun · ↑/↓ Çalışma Alanı · Enter/Esc Odaklan · Alt+; Yeni PTY) ",
+                Style::default().fg(FG_MUTED),
+            ),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT_GOLD))
+        .style(Style::default().bg(BG_CANVAS));
+
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+    if inner.width < 12 || inner.height < 4 {
+        return;
+    }
+
+    let cards = app.spatial.compute_overview_layout(inner);
+    for card in cards {
+        let Some(ws) = app.spatial.workspaces.get(card.workspace_idx) else {
+            continue;
+        };
+        let Some(col) = ws.columns.get(card.col_idx) else {
+            continue;
+        };
+
+        let border_col = if card.is_focused {
+            ACCENT_GOLD
+        } else {
+            BORDER_SUBTLE
+        };
+        let card_block = Block::default()
+            .title(Line::from(vec![
+                Span::styled(
+                    format!(" [{}] ", ws.name),
+                    Style::default().fg(ACCENT_VIOLET),
+                ),
+                Span::styled(
+                    format!("{} ({}) ", col.title(), col.width.label()),
+                    Style::default()
+                        .fg(if card.is_focused {
+                            ACCENT_GOLD
+                        } else {
+                            FG_PRIMARY
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]))
+            .borders(Borders::ALL)
+            .border_type(if card.is_focused {
+                BorderType::Double
+            } else {
+                BorderType::Rounded
+            })
+            .border_style(Style::default().fg(border_col))
+            .style(Style::default().bg(BG_PANEL));
+
+        let c_inner = card_block.inner(card.rect);
+        frame.render_widget(card_block, card.rect);
+        if c_inner.width < 4 || c_inner.height == 0 {
+            continue;
+        }
+
+        let mut body = vec![Line::from(Span::styled(
+            clip_width(&col.status_line, c_inner.width as usize),
+            Style::default().fg(ACCENT_EMERALD),
+        ))];
+        if col.preview_lines.is_empty() {
+            if col.kind.is_primary() {
+                body.push(Line::from(Span::styled(
+                    format!(
+                        "{} {} · {} kayıt",
+                        app.session_emoji,
+                        app.session_codename,
+                        app.timeline.len()
+                    ),
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+        } else {
+            for pl in col.preview_lines.iter().take(c_inner.height.saturating_sub(1) as usize) {
+                body.push(Line::from(Span::styled(
+                    clip_width(pl, c_inner.width as usize),
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+        }
+        frame.render_widget(Paragraph::new(body), c_inner);
+    }
+}
+
+fn draw_zen_widgets_overlay(frame: &mut Frame, app: &AppState, area: Rect) {
+    let card_w = 44u16.min(area.width.saturating_sub(2));
+    let card_h = 12u16.min(area.height.saturating_sub(1));
+    if card_w < 24 || card_h < 6 {
+        return;
+    }
+
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(card_w + 1),
+        y: area.y + 1,
+        width: card_w,
+        height: card_h,
+    };
+    frame.render_widget(Clear, rect);
+
+    let block = Block::default()
+        .title(Line::from(vec![Span::styled(
+            " 🧘 ZEN BİLGİ KARTLARI (`Alt+I` / `F4`) ",
+            Style::default()
+                .fg(Color::Rgb(11, 15, 23))
+                .bg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        )]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT_CYAN))
+        .style(Style::default().bg(BG_POPUP));
+
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let w = inner.width as usize;
+
+    let cache_desc = match app.prompt_cache.state(app.config.active_provider) {
+        CacheState::Empty => "Henüz tur yok".to_string(),
+        CacheState::Warm {
+            remaining_secs,
+            cached_tokens,
+        } => format!("🔥 Sıcak ({remaining_secs}sn · {cached_tokens} tok)"),
+        CacheState::ExpiringSoon {
+            remaining_secs,
+            cached_tokens,
+        } => format!("⏳ Azaldı ({remaining_secs}sn · {cached_tokens} tok)"),
+        CacheState::Cold { resend_tokens, .. } => {
+            format!("🧊 Soğuk (~{} tok)", resend_tokens)
+        }
+    };
+
+    let todo_guard = app.todo_board.read();
+    let todo_total = todo_guard.items().len();
+    let todo_open = todo_guard.incomplete_count();
+    drop(todo_guard);
+
+    let bg_all = app.bg_tasks.list();
+    let bg_running = bg_all
+        .iter()
+        .filter(|b| b.state == crate::bg_tasks::BgTaskState::Running)
+        .count();
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("📊 Oturum: ", Style::default().fg(ACCENT_GOLD)),
+            Span::styled(
+                clip_width(
+                    &format!(
+                        "{} {} · #{} tur",
+                        app.session_emoji, app.session_codename, app.turn_counter
+                    ),
+                    w.saturating_sub(11),
+                ),
+                Style::default().fg(FG_PRIMARY),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("🔥 KV Önbellek: ", Style::default().fg(ACCENT_EMERALD)),
+            Span::styled(
+                clip_width(&cache_desc, w.saturating_sub(16)),
+                Style::default().fg(FG_PRIMARY),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("⚡ Şema Diyeti: ", Style::default().fg(ACCENT_CYAN)),
+            Span::styled(
+                format!(
+                    "{}/{} araç (-%{:.0} · ~{} tok)",
+                    app.last_schema_diet.active_tool_count,
+                    app.last_schema_diet.full_catalog_count,
+                    app.last_schema_diet.savings_pct,
+                    app.last_schema_diet.active_schema_tokens
+                ),
+                Style::default().fg(FG_PRIMARY),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("📋 Güven Todo: ", Style::default().fg(ACCENT_VIOLET)),
+            Span::styled(
+                format!(
+                    "{} tamam / {} açık",
+                    todo_total.saturating_sub(todo_open),
+                    todo_open
+                ),
+                Style::default().fg(FG_PRIMARY),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("⚙ Arka Plan : ", Style::default().fg(ACCENT_GOLD)),
+            Span::styled(
+                format!("{bg_running} çalışan / {} toplam (`/bg`)", bg_all.len()),
+                Style::default().fg(FG_PRIMARY),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("⊞ Mekansal   : ", Style::default().fg(ACCENT_CYAN)),
+            Span::styled(
+                format!(
+                    "{} sütun · Diff: {}",
+                    app.spatial.total_columns(),
+                    if app.diffs_collapsed {
+                        "Dar (`Alt+E`)"
+                    } else {
+                        "Açık"
+                    }
+                ),
+                Style::default().fg(FG_MUTED),
+            ),
+        ]),
+    ];
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_resume_modal(frame: &mut Frame, app: &AppState, area: Rect) {
+    let Some(modal) = app.resume_modal.as_ref() else {
+        return;
+    };
+
+    let modal_w = area.width.saturating_sub(6).min(108).max(40);
+    let modal_h = area.height.saturating_sub(4).min(28).max(10);
+    let modal_rect = Rect {
+        x: area.x + area.width.saturating_sub(modal_w) / 2,
+        y: area.y + area.height.saturating_sub(modal_h) / 2,
+        width: modal_w,
+        height: modal_h,
+    };
+
+    frame.render_widget(Clear, modal_rect);
+
+    let outer = Block::default()
+        .title(Line::from(vec![
+            Span::styled(
+                " ♻ OTURUM SEÇİCİ & CANLI ÖNİZLEME (`/resume` · `Alt+R`) ",
+                Style::default()
+                    .fg(Color::Rgb(11, 15, 23))
+                    .bg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " (↑/↓ Seç · Yazarak Ara · Enter Yükle · Esc Kapat) ",
+                Style::default().fg(FG_MUTED),
+            ),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(ACCENT_CYAN))
+        .style(Style::default().bg(BG_MODAL));
+
+    let inner = outer.inner(modal_rect);
+    frame.render_widget(outer, modal_rect);
+    if inner.width < 20 || inner.height < 4 {
+        return;
+    }
+
+    let vsplit = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(2)])
+        .split(inner);
+
+    let filter_prefix = " 🔍 FTS5 Ara: ";
+    let filter_line = Line::from(vec![
+        Span::styled(
+            filter_prefix,
+            Style::default()
+                .fg(ACCENT_GOLD)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(modal.filter.clone(), Style::default().fg(FG_PRIMARY)),
+        Span::styled(
+            format!("  ({} oturum)", modal.sessions.len()),
+            Style::default().fg(FG_DIM),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(filter_line), vsplit[0]);
+
+    let cursor_x = vsplit[0]
+        .x
+        .saturating_add((UnicodeWidthStr::width(filter_prefix) + UnicodeWidthStr::width(modal.filter.as_str())) as u16)
+        .min(vsplit[0].x + vsplit[0].width.saturating_sub(1));
+    frame.set_cursor_position(Position::new(cursor_x, vsplit[0].y));
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(vsplit[1]);
+
+    // Left column: session catalog list
+    let left_block = Block::default()
+        .title(Span::styled(
+            " Kayıtlı Oturumlar ",
+            Style::default()
+                .fg(ACCENT_GOLD)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_SUBTLE));
+    let left_inner = left_block.inner(cols[0]);
+    frame.render_widget(left_block, cols[0]);
+
+    let mut list_lines = Vec::new();
+    if modal.sessions.is_empty() {
+        list_lines.push(Line::from(Span::styled(
+            "Kayıtlı veya eşleşen oturum bulunamadı.",
+            Style::default().fg(FG_DIM),
+        )));
+    } else {
+        let max_rows = left_inner.height as usize;
+        let sel = modal.selected.min(modal.sessions.len() - 1);
+        let start = if sel >= max_rows && max_rows > 0 {
+            sel + 1 - max_rows
+        } else {
+            0
+        };
+        for (off, s) in modal.sessions.iter().skip(start).take(max_rows).enumerate() {
+            let idx = start + off;
+            let is_sel = idx == sel;
+            let bg = if is_sel {
+                Color::Rgb(32, 48, 76)
+            } else {
+                BG_MODAL
+            };
+            let health = if s.clean_exit { "✓" } else { "⚡" };
+            let row_txt = format!(
+                "{}{} {} · {} ({}t)",
+                if is_sel { "▸ " } else { "  " },
+                s.emoji,
+                s.codename,
+                s.title,
+                s.user_turns + s.assistant_turns
+            );
+            list_lines.push(Line::from(vec![
+                Span::styled(
+                    clip_width(&row_txt, left_inner.width.saturating_sub(3) as usize),
+                    Style::default()
+                        .fg(if is_sel { ACCENT_CYAN } else { FG_PRIMARY })
+                        .bg(bg)
+                        .add_modifier(if is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    format!(" {health}"),
+                    Style::default()
+                        .fg(if s.clean_exit {
+                            ACCENT_EMERALD
+                        } else {
+                            ACCENT_GOLD
+                        })
+                        .bg(bg),
+                ),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(list_lines), left_inner);
+
+    // Right column: live Markdown transcript preview
+    let right_block = Block::default()
+        .title(Span::styled(
+            " Canlı Transkript Önizleme ",
+            Style::default()
+                .fg(ACCENT_EMERALD)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_SUBTLE));
+    let right_inner = right_block.inner(cols[1]);
+    frame.render_widget(right_block, cols[1]);
+
+    let mut preview_lines = Vec::new();
+    let pw = right_inner.width.saturating_sub(2) as usize;
+    if modal.preview_messages.is_empty() {
+        preview_lines.push(Line::from(Span::styled(
+            "Önizlenecek mesaj yok.",
+            Style::default().fg(FG_DIM),
+        )));
+    } else {
+        for msg in modal.preview_messages.iter().take(12) {
+            let (tag, col) = match msg.role {
+                MessageRole::User => ("SEN:", ACCENT_GOLD),
+                MessageRole::Assistant => ("AJAN:", ACCENT_CYAN),
+                MessageRole::Tool => ("ARAÇ:", ACCENT_VIOLET),
+                MessageRole::System => ("SİSTEM:", FG_DIM),
+            };
+            preview_lines.push(Line::from(Span::styled(
+                tag,
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            )));
+            preview_lines.extend(
+                render_markdown_lines(&msg.content, pw.max(12))
+                    .into_iter()
+                    .take(5),
+            );
+            preview_lines.push(Line::raw(""));
+        }
+    }
+    frame.render_widget(Paragraph::new(preview_lines), right_inner);
+}
+
+fn draw_input_box(frame: &mut Frame, app: &AppState, area: Rect, claim_cursor: bool) {
     let accent = mode_accent(app.mode);
+    let pty_focused = !app.spatial.is_overview()
+        && matches!(
+            app.spatial.focused_column().map(|c| &c.kind),
+            Some(SpatialPaneKind::PtyColumn { .. })
+        );
 
     let title_line = if app.reverse_search.is_some() {
         Line::from(vec![Span::styled(
             " 🔍 GEÇMİŞTE CANLI ARAMA (Enter: Çalıştır | Tab/→: Düzenle | Ctrl+R: Eski | Esc: İptal) ",
             Style::default().fg(ACCENT_GOLD).add_modifier(Modifier::BOLD),
+        )])
+    } else if pty_focused && app.input.is_empty() {
+        Line::from(vec![Span::styled(
+            " 🖥 GÖMÜLÜ PTY ODAKLI — Doğrudan terminale yazıyorsunuz (`Alt+H`: Ana Oturum · `Alt+W`: Kapat · `Ctrl+F`: AI Doktor) ",
+            Style::default()
+                .fg(ACCENT_EMERALD)
+                .add_modifier(Modifier::BOLD),
         )])
     } else {
         let mode_hint = match app.mode {
@@ -1154,7 +1877,7 @@ fn draw_input_box(frame: &mut Frame, app: &AppState, area: Rect) {
     ]);
     frame.render_widget(Paragraph::new(line), inner);
 
-    if app.approval_queue.is_empty() {
+    if claim_cursor && app.approval_queue.is_empty() {
         let cursor_x = inner
             .x
             .saturating_add((prefix_w + visible_cursor_offset) as u16)
@@ -1181,9 +1904,19 @@ fn draw_footer_strip(frame: &mut Frame, app: &AppState, area: Rect) {
                 .fg(ACCENT_EMERALD)
                 .add_modifier(Modifier::BOLD),
         )
+    } else if let Some(cold_warn) = app
+        .prompt_cache
+        .cold_warning_banner_tr(app.config.active_provider, Instant::now())
+    {
+        Span::styled(
+            format!(" {cold_warn} "),
+            Style::default()
+                .fg(ACCENT_CORAL)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
         Span::styled(
-            " Hazır · `/help` Komutlar · `Ctrl+R` Geçmiş Ara · `PgUp/PgDn` Kaydır · `/quit` Çıkış",
+            " Hazır · `Alt+;` PTY · `Alt+O` Kuş Bakışı · `Alt+I` Zen · `Alt+R` Oturum · `/help` Komutlar · `/quit` Çıkış",
             Style::default().fg(FG_DIM),
         )
     };
@@ -1516,5 +2249,64 @@ mod tests {
         let masked = mask_live_input_preserving_chars("/key openrouter sk-secret-1234");
         assert_eq!(masked, "/key openrouter **************");
         assert_eq!(masked.len(), "/key openrouter sk-secret-1234".len());
+    }
+
+    #[test]
+    fn renders_v2_spatial_strip_overview_zen_resume_and_cold_cache() {
+        let backend = TestBackend::new(132, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = AppState::new(std::env::temp_dir(), KorkutConfig::default(), false);
+
+        // 1. Spawn specialist agent column + Zen widgets + collapsible diff card
+        app.spawn_agent_column(AgentRole::Coder);
+        app.show_zen_widgets = true;
+        app.timeline.push(TimelineEntry::DiffCard {
+            title: "src/main.rs".to_string(),
+            diff: "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n fn main() {\n+    println!(\"v2\");\n }\n".to_string(),
+        });
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut app);
+            })
+            .unwrap();
+
+        // 2. Render 2D Bird's-Eye Spatial Overview (`Alt+O`)
+        app.spatial.toggle_overview();
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut app);
+            })
+            .unwrap();
+        app.spatial.toggle_overview();
+
+        // 3. Render two-column `/resume` picker modal
+        app.open_resume_modal("");
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut app);
+            })
+            .unwrap();
+        app.resume_modal = None;
+
+        // 4. Render Cold Prompt Cache warning banner in footer
+        app.prompt_cache.last_request_at =
+            Some(Instant::now() - std::time::Duration::from_secs(950));
+        app.prompt_cache.cached_prompt_tokens = 12_400;
+        let rendered = terminal
+            .draw(|frame| {
+                draw(frame, &mut app);
+            })
+            .unwrap();
+        let mut buf_text = String::new();
+        for y in 0..rendered.area.height {
+            for x in 0..rendered.area.width {
+                buf_text.push_str(rendered.buffer[(x, y)].symbol());
+            }
+            buf_text.push('\n');
+        }
+        assert!(
+            buf_text.contains("Prompt önbelleği soğudu"),
+            "expected cold prompt cache warning in footer"
+        );
     }
 }

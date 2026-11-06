@@ -1,8 +1,15 @@
+use crate::bg_tasks::BgTaskManager;
+use crate::gates::{SteppedTodoBoard, TodoStatus};
+use crate::graphics::{detect_graphics_protocol, format_image_badge, inspect_image_dimensions};
+use crate::markdown::render_mermaid_lines;
+use crate::memory::MemoryStore;
 use crate::sandbox::{
     best_effort_canonicalize, classify_command_risk, lexical_normalize, primary_command_token,
     shell_like_tokens,
 };
+use crate::schema_diet::{ToolCategory, category_specs, parse_activate_tools_args};
 use crate::shell::StatefulShell;
+use crate::swarm_bus::SwarmBus;
 use crate::types::{
     AgentRole, ApprovalDecision, ApprovalRequest, RiskLevel, SandboxPolicy, ToolCall, ToolResult,
     ToolSpec, UiEvent,
@@ -12,6 +19,7 @@ use ignore::WalkBuilder;
 use regex::Regex;
 use serde_json::{Value, json};
 use similar::TextDiff;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +41,13 @@ pub struct ToolContext {
     pub sandbox_policy: SandboxPolicy,
     pub event_tx: Option<UnboundedSender<UiEvent>>,
     pub approved_prefixes: Arc<Mutex<Vec<String>>>,
+    pub unlocked_categories: Arc<parking_lot::RwLock<HashSet<ToolCategory>>>,
+    pub todo_board: Arc<parking_lot::RwLock<SteppedTodoBoard>>,
+    pub bg_tasks: BgTaskManager,
+    pub swarm_bus: Option<SwarmBus>,
+    pub memory: Option<MemoryStore>,
+    pub agent_codename: String,
+    pub agent_emoji: String,
 }
 
 impl ToolContext {
@@ -46,6 +61,13 @@ impl ToolContext {
             sandbox_policy,
             event_tx,
             approved_prefixes: Arc::new(Mutex::new(Vec::new())),
+            unlocked_categories: Arc::new(parking_lot::RwLock::new(HashSet::new())),
+            todo_board: Arc::new(parking_lot::RwLock::new(SteppedTodoBoard::new())),
+            bg_tasks: BgTaskManager::new(),
+            swarm_bus: None,
+            memory: None,
+            agent_codename: "Bozkurt".to_string(),
+            agent_emoji: "🐺".to_string(),
         }
     }
 }
@@ -260,6 +282,15 @@ pub async fn execute_tool_call(
         "write_file" => exec_write_file(call, ctx),
         "edit_file" => exec_edit_file(call, ctx),
         "run_command" => exec_run_command(call, ctx).await,
+        "activate_tools" => exec_activate_tools(call, ctx),
+        "todo_step" => exec_todo_step(call, ctx),
+        "bg_task" => exec_bg_task(call, ctx),
+        "session_search" => exec_session_search(call, ctx),
+        "remember_note" => exec_remember_note(call, ctx),
+        "swarm_broadcast" => exec_swarm_broadcast(call, ctx),
+        "swarm_check_activity" => exec_swarm_check_activity(call, ctx),
+        "render_diagram" => exec_render_diagram(call, ctx),
+        "debug_tui" => exec_debug_tui(call, ctx),
         unknown => ToolResult {
             tool_call_id: call.id.clone(),
             name: call.name.clone(),
@@ -298,6 +329,79 @@ fn summarize_tool_call(call: &ToolCall) -> String {
             .get("command")
             .and_then(Value::as_str)
             .unwrap_or("")
+            .to_string(),
+        "activate_tools" => {
+            let cats = parse_activate_tools_args(&call.arguments);
+            if cats.is_empty() {
+                "uzman araçlar".to_string()
+            } else {
+                cats.iter().map(|c| c.slug()).collect::<Vec<_>>().join(", ")
+            }
+        }
+        "todo_step" => {
+            let id = call.arguments.get("id").and_then(Value::as_str).unwrap_or("todo");
+            let conf = call
+                .arguments
+                .get("confidence")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!("{id} (%{conf})")
+        }
+        "bg_task" => {
+            let act = call
+                .arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list");
+            let detail = call
+                .arguments
+                .get("id")
+                .or_else(|| call.arguments.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if detail.is_empty() {
+                act.to_string()
+            } else {
+                format!("{act}: {detail}")
+            }
+        }
+        "session_search" => call
+            .arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "remember_note" => call
+            .arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("not")
+            .to_string(),
+        "swarm_broadcast" => call
+            .arguments
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(48)
+            .collect(),
+        "swarm_check_activity" => call
+            .arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("tüm sürü")
+            .to_string(),
+        "render_diagram" => call
+            .arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("mermaid")
+            .to_string(),
+        "debug_tui" => call
+            .arguments
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap_or("layout")
             .to_string(),
         _ => call.name.clone(),
     }
@@ -347,6 +451,20 @@ fn exec_read_file(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
         Ok(b) => b,
         Err(e) => return err_result(call, &format!("Dosya okuma hatası ({raw_path}): {e}")),
     };
+
+    if let Some((w, h, fmt)) = inspect_image_dimensions(&bytes) {
+        let rel_label = relative_display(&ctx.workspace, &resolved);
+        let badge = format_image_badge(w, h, fmt);
+        let proto = detect_graphics_protocol();
+        return ok_result(
+            call,
+            format!(
+                "{badge}\nDosya: {rel_label} ({} bayt) · Aktif Terminal Görsel Protokolü: {proto:?}",
+                bytes.len()
+            ),
+            None,
+        );
+    }
 
     let sample_len = bytes.len().min(8192);
     if bytes[..sample_len].contains(&0) {
@@ -621,11 +739,31 @@ fn exec_write_file(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
 
     let line_count = new_content.lines().count();
     let verb = if existed { "güncellendi" } else { "oluşturuldu" };
-    ok_result(
-        call,
-        format!("'{rel_label}' başarıyla {verb} ({line_count} satır, {} bayt).", new_content.len()),
-        diff_preview,
-    )
+    let mut msg = format!(
+        "'{rel_label}' başarıyla {verb} ({line_count} satır, {} bayt).",
+        new_content.len()
+    );
+    if let Some(bus) = &ctx.swarm_bus {
+        let overlaps = bus.overlapping_activities(&ctx.agent_codename, &rel_label);
+        bus.record_file_activity(
+            &ctx.agent_codename,
+            &ctx.agent_emoji,
+            &rel_label,
+            Vec::new(),
+            format!("dosya {verb}"),
+        );
+        if !overlaps.is_empty() {
+            let peers: Vec<String> = overlaps
+                .iter()
+                .map(|ev| format!("{} {}", ev.agent_emoji, ev.agent_codename))
+                .collect();
+            msg.push_str(&format!(
+                "\n⚠ Sürü Çakışma Uyarısı: '{rel_label}' üzerinde şu akran ajan(lar) da çalıştı: {}",
+                peers.join(", ")
+            ));
+        }
+    }
+    ok_result(call, msg, diff_preview)
 }
 
 fn exec_edit_file(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
@@ -688,11 +826,28 @@ fn exec_edit_file(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
         Some(diff)
     };
 
-    ok_result(
-        call,
-        format!("'{rel_label}' cerrahi olarak güncellendi."),
-        diff_preview,
-    )
+    let mut msg = format!("'{rel_label}' cerrahi olarak güncellendi.");
+    if let Some(bus) = &ctx.swarm_bus {
+        let overlaps = bus.overlapping_activities(&ctx.agent_codename, &rel_label);
+        bus.record_file_activity(
+            &ctx.agent_codename,
+            &ctx.agent_emoji,
+            &rel_label,
+            Vec::new(),
+            "cerrahi düzenleme (edit_file)",
+        );
+        if !overlaps.is_empty() {
+            let peers: Vec<String> = overlaps
+                .iter()
+                .map(|ev| format!("{} {}", ev.agent_emoji, ev.agent_codename))
+                .collect();
+            msg.push_str(&format!(
+                "\n⚠ Sürü Çakışma Uyarısı: '{rel_label}' üzerinde şu akran ajan(lar) da çalıştı: {}",
+                peers.join(", ")
+            ));
+        }
+    }
+    ok_result(call, msg, diff_preview)
 }
 
 async fn exec_run_command(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
@@ -819,6 +974,493 @@ fn command_matches_prefix(cmd: &str, approved_prefix: &str) -> bool {
         return false;
     }
     extract_approval_prefix(cmd) == approved_prefix
+}
+
+fn exec_activate_tools(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
+    let cats = parse_activate_tools_args(&call.arguments);
+    if cats.is_empty() {
+        return err_result(
+            call,
+            "Geçerli bir kategori belirtilmedi. Kullanılabilir kategoriler: todo, bg, memory, swarm, visual, dir.",
+        );
+    }
+
+    let mut unlocked_names = Vec::new();
+    let mut tool_names = Vec::new();
+    {
+        let mut guard = ctx.unlocked_categories.write();
+        for cat in &cats {
+            guard.insert(*cat);
+            unlocked_names.push(format!("{} ({})", cat.label_tr(), cat.slug()));
+            for spec in category_specs(*cat, false) {
+                if !tool_names.contains(&spec.name) {
+                    tool_names.push(spec.name);
+                }
+            }
+        }
+    }
+
+    ok_result(
+        call,
+        format!(
+            "✓ Uzman araç kategorileri etkinleştirildi: {}\nAçılan araçlar: {}",
+            unlocked_names.join(", "),
+            tool_names.join(", ")
+        ),
+        None,
+    )
+}
+
+fn exec_todo_step(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
+    let Some(id) = call
+        .arguments
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err_result(call, "Eksik parametre: 'id' zorunludur.");
+    };
+    let title = call
+        .arguments
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(id);
+    let raw_status = call
+        .arguments
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("in_progress");
+    let Some(status) = TodoStatus::from_str_loose(raw_status) else {
+        return err_result(
+            call,
+            &format!("Geçersiz 'status' değeri: '{raw_status}' (pending|in_progress|completed|blocked)."),
+        );
+    };
+    let confidence = call
+        .arguments
+        .get("confidence")
+        .and_then(Value::as_i64)
+        .map(|n| n.clamp(0, 100) as u8)
+        .unwrap_or(50);
+    let evidence = call
+        .arguments
+        .get("evidence")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    let mut board = ctx.todo_board.write();
+    match board.upsert(id.to_string(), title.to_string(), status, confidence, evidence) {
+        Ok(_) => {
+            let summary = board.render_card_lines().join("\n");
+            ok_result(call, summary, None)
+        }
+        Err(violation) => err_result(call, &violation.reason_tr),
+    }
+}
+
+fn exec_bg_task(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim()
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "spawn" => {
+            let Some(command) = call
+                .arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return err_result(call, "'spawn' eylemi için 'command' zorunludur.");
+            };
+            let title = call
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match ctx
+                .bg_tasks
+                .spawn_task(title, command.to_string(), &ctx.workspace, ctx.sandbox_policy)
+            {
+                Ok(task_id) => ok_result(
+                    call,
+                    format!("✓ Arka plan görevi başlatıldı: `{task_id}` (`{command}`)"),
+                    None,
+                ),
+                Err(e) => err_result(call, &e.to_string()),
+            }
+        }
+        "status" => {
+            let Some(id) = call.arguments.get("id").and_then(Value::as_str) else {
+                return err_result(call, "'status' eylemi için 'id' zorunludur.");
+            };
+            match ctx.bg_tasks.status(id) {
+                Some(snap) => {
+                    let pct = snap
+                        .progress_pct
+                        .map(|p| format!(" · %{p}"))
+                        .unwrap_or_default();
+                    let code = snap
+                        .exit_code
+                        .map(|c| format!(" · çıkış={c}"))
+                        .unwrap_or_default();
+                    ok_result(
+                        call,
+                        format!(
+                            "[{}] {} — {}{}{} ({} ms)\nSon satır: {}",
+                            snap.id,
+                            snap.title,
+                            snap.state.label_tr(),
+                            pct,
+                            code,
+                            snap.elapsed_ms,
+                            if snap.latest_line.is_empty() {
+                                "(henüz çıktı yok)"
+                            } else {
+                                &snap.latest_line
+                            }
+                        ),
+                        None,
+                    )
+                }
+                None => err_result(call, &format!("Arka plan görevi bulunamadı: '{id}'")),
+            }
+        }
+        "list" => {
+            let items = ctx.bg_tasks.list();
+            if items.is_empty() {
+                return ok_result(call, "(aktif veya geçmiş arka plan görevi yok)".to_string(), None);
+            }
+            let lines: Vec<String> = items
+                .into_iter()
+                .map(|s| {
+                    let pct = s.progress_pct.map(|p| format!(" %{p}")).unwrap_or_default();
+                    format!(
+                        "• [{}] {} — {}{} ({} ms)",
+                        s.id,
+                        s.title,
+                        s.state.label_tr(),
+                        pct,
+                        s.elapsed_ms
+                    )
+                })
+                .collect();
+            ok_result(call, lines.join("\n"), None)
+        }
+        "tail" => {
+            let Some(id) = call.arguments.get("id").and_then(Value::as_str) else {
+                return err_result(call, "'tail' eylemi için 'id' zorunludur.");
+            };
+            let lines = call
+                .arguments
+                .get("lines")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, 200))
+                .unwrap_or(30);
+            match ctx.bg_tasks.output_tail(id, lines) {
+                Some(out) if out.is_empty() => {
+                    ok_result(call, format!("({id}: henüz çıktı yok)"), None)
+                }
+                Some(out) => ok_result(call, out, None),
+                None => err_result(call, &format!("Arka plan görevi bulunamadı: '{id}'")),
+            }
+        }
+        "kill" => {
+            let Some(id) = call.arguments.get("id").and_then(Value::as_str) else {
+                return err_result(call, "'kill' eylemi için 'id' zorunludur.");
+            };
+            match ctx.bg_tasks.kill(id) {
+                Ok(true) => ok_result(call, format!("✓ `{id}` arka plan görevi sonlandırıldı."), None),
+                Ok(false) => ok_result(call, format!("`{id}` zaten tamamlanmış durumda."), None),
+                Err(e) => err_result(call, &e.to_string()),
+            }
+        }
+        other => err_result(
+            call,
+            &format!("Bilinmeyen bg_task eylemi: '{other}' (spawn|status|list|tail|kill)."),
+        ),
+    }
+}
+
+fn exec_session_search(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
+    let Some(query) = call.arguments.get("query").and_then(Value::as_str) else {
+        return err_result(call, "Eksik parametre: 'query' zorunludur.");
+    };
+    let limit = call
+        .arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 20))
+        .unwrap_or(5);
+
+    let store_opt = ctx
+        .memory
+        .clone()
+        .or_else(|| MemoryStore::open_default().ok());
+    let Some(store) = store_opt else {
+        return err_result(call, "Yerel SQLite FTS5 hafıza veritabanı açılamadı.");
+    };
+
+    let sessions = store.search_sessions(query, limit).unwrap_or_default();
+    let notes = store
+        .search(Some(&ctx.workspace), query, limit)
+        .unwrap_or_default();
+
+    if sessions.is_empty() && notes.is_empty() {
+        return ok_result(
+            call,
+            format!("'{query}' için kayıtlı oturum veya proje hafızası bulunamadı."),
+            None,
+        );
+    }
+
+    let mut out = String::new();
+    if !sessions.is_empty() {
+        out.push_str(&format!("### Eşleşen Oturumlar ({}):\n", sessions.len()));
+        for s in sessions {
+            out.push_str(&format!(
+                "- {} **{}** (`{}`) · {} ({} kullanıcı / {} asistan turu, ~{} tok)\n",
+                s.emoji,
+                s.codename,
+                &s.session_id[..s.session_id.len().min(8)],
+                s.title,
+                s.user_turns,
+                s.assistant_turns,
+                s.approx_tokens
+            ));
+        }
+    }
+    if !notes.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("### Eşleşen Proje Notları ({}):\n", notes.len()));
+        for n in notes {
+            out.push_str(&format!("- **[{}] {}**: {}\n", n.category, n.title, n.content));
+        }
+    }
+    ok_result(call, out.trim_end().to_string(), None)
+}
+
+fn exec_remember_note(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
+    let Some(title) = call
+        .arguments
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err_result(call, "Eksik parametre: 'title' zorunludur.");
+    };
+    let Some(content) = call
+        .arguments
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err_result(call, "Eksik parametre: 'content' zorunludur.");
+    };
+    let category = call
+        .arguments
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("architecture");
+
+    let store_opt = ctx
+        .memory
+        .clone()
+        .or_else(|| MemoryStore::open_default().ok());
+    let Some(store) = store_opt else {
+        return err_result(call, "Yerel SQLite FTS5 hafıza veritabanı açılamadı.");
+    };
+
+    match store.remember(&ctx.workspace, category, title, content) {
+        Ok(id) => ok_result(
+            call,
+            format!("✓ Proje hafızasına kaydedildi (#{id} · [{category}] {title})."),
+            None,
+        ),
+        Err(e) => err_result(call, &format!("Hafıza kayıt hatası: {e}")),
+    }
+}
+
+fn exec_swarm_broadcast(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
+    let Some(message) = call
+        .arguments
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err_result(call, "Eksik parametre: 'message' zorunludur.");
+    };
+    let to = call
+        .arguments
+        .get("to")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    if let Some(bus) = &ctx.swarm_bus {
+        bus.broadcast(&ctx.agent_codename, &ctx.agent_emoji, to.clone(), message);
+        let target_label = to.as_deref().unwrap_or("tüm sürü ajanları");
+        ok_result(
+            call,
+            format!(
+                "📢 Sürü mesajı yayınlandı ({} {} -> {target_label}): {message}",
+                ctx.agent_emoji, ctx.agent_codename
+            ),
+            None,
+        )
+    } else {
+        ok_result(
+            call,
+            format!("(Tekil ajan kipi — aktif Swarm veri yolu yok; not alındı: {message})"),
+            None,
+        )
+    }
+}
+
+fn exec_swarm_check_activity(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
+    let limit = call
+        .arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 50))
+        .unwrap_or(10);
+    let path_opt = call
+        .arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    let Some(bus) = &ctx.swarm_bus else {
+        return ok_result(
+            call,
+            "(Tekil ajan kipi — aktif Swarm akran etkinliği yok)".to_string(),
+            None,
+        );
+    };
+
+    if let Some(rel_path) = path_opt {
+        let overlaps = bus.overlapping_activities(&ctx.agent_codename, rel_path);
+        if overlaps.is_empty() {
+            return ok_result(
+                call,
+                format!("✓ `{rel_path}` üzerinde çakışan başka bir akran ajan etkinliği yok."),
+                None,
+            );
+        }
+        let lines: Vec<String> = overlaps
+            .into_iter()
+            .map(|ev| {
+                format!(
+                    "⚠ {} {} — `{}`: {}",
+                    ev.agent_emoji, ev.agent_codename, ev.rel_path, ev.intent
+                )
+            })
+            .collect();
+        return ok_result(call, lines.join("\n"), None);
+    }
+
+    let digest = bus.recent_digest(limit);
+    if digest.is_empty() {
+        ok_result(call, "(Henüz kayıtlı sürü etkinliği yok)".to_string(), None)
+    } else {
+        ok_result(call, digest.join("\n"), None)
+    }
+}
+
+fn exec_render_diagram(call: &ToolCall, _ctx: &ToolContext) -> ToolResult {
+    let Some(source) = call
+        .arguments
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err_result(call, "Eksik parametre: 'source' zorunludur.");
+    };
+    let title = call
+        .arguments
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Mimari Diyagram");
+
+    let lines = render_mermaid_lines(source, 88);
+    let mut rendered = format!("### ◇ {title}\n");
+    for line in lines {
+        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        rendered.push_str(&plain);
+        rendered.push('\n');
+    }
+    ok_result(call, rendered.trim_end().to_string(), None)
+}
+
+fn exec_debug_tui(call: &ToolCall, ctx: &ToolContext) -> ToolResult {
+    let target = call
+        .arguments
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("state");
+    let inspect = call
+        .arguments
+        .get("inspect")
+        .and_then(Value::as_str)
+        .unwrap_or("state");
+
+    let proto = detect_graphics_protocol();
+    let active_bg = ctx.bg_tasks.active_count();
+    let todo_summary = {
+        let board = ctx.todo_board.read();
+        format!(
+            "{}/{} tamamlandı (genel güven %{})",
+            board.completed_count(),
+            board.items().len(),
+            board.overall_confidence()
+        )
+    };
+    let unlocked: Vec<&str> = ctx
+        .unlocked_categories
+        .read()
+        .iter()
+        .map(|c| c.slug())
+        .collect();
+
+    let mut report = format!(
+        "🔍 Korkut TUI Öz-Denetim (`target={target}`, `inspect={inspect}`)\n\
+         • Ajan Kimliği: {} {}\n\
+         • Çalışma Alanı: {}\n\
+         • Sandbox Politikası: {}\n\
+         • Görsel Protokolü: {proto:?}\n\
+         • Açık Uzman Araç Kategorileri: [{}]\n\
+         • Aktif Arka Plan Görevleri: {active_bg}\n\
+         • Güven Panosu (Todo): {todo_summary}",
+        ctx.agent_emoji,
+        ctx.agent_codename,
+        ctx.workspace.display(),
+        ctx.sandbox_policy.badge_tr(),
+        unlocked.join(", ")
+    );
+
+    if let Some(sample) = call
+        .arguments
+        .get("ansi_sample")
+        .or_else(|| call.arguments.get("text"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let mut screen = crate::pty_pane::PtyScreen::new(80, 12);
+        screen.process_bytes(sample.as_bytes());
+        let plain = screen.plain_text_tail(12);
+        let (cx, cy) = screen.cursor_pos();
+        report.push_str(&format!(
+            "\n• VT100 Çözümlenmiş Metin (imleç {cx},{cy}): {plain}"
+        ));
+    }
+
+    ok_result(call, report, None)
 }
 
 fn ok_result(call: &ToolCall, content: String, diff_preview: Option<String>) -> ToolResult {
@@ -1031,6 +1673,175 @@ mod tests {
 
         drop(interactive_ctx);
         let _ = responder.await;
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn test_v2_lazy_tools_confidence_todo_bg_swarm_and_image_badge() {
+        let ws = temp_workspace("korkut-v2-tools");
+        let mem = crate::memory::MemoryStore::open(PathBuf::from(":memory:")).unwrap();
+        let bus = crate::swarm_bus::SwarmBus::new();
+
+        let mut ctx = ToolContext::new(ws.clone(), SandboxPolicy::StrictSeatbelt, None);
+        ctx.memory = Some(mem);
+        ctx.swarm_bus = Some(bus.clone());
+        ctx.agent_codename = "Bozkurt".into();
+        ctx.agent_emoji = "🐺".into();
+
+        // 1. `activate_tools` unlocks requested categories
+        let act_res = execute_tool_call(
+            &ToolCall {
+                id: "v1".into(),
+                name: "activate_tools".into(),
+                arguments: json!({ "categories": ["todo", "bg", "memory", "swarm", "visual"] }),
+            },
+            &ctx,
+            AgentRole::Architect,
+        )
+        .await;
+        assert!(!act_res.is_error, "{}", act_res.content);
+        assert_eq!(ctx.unlocked_categories.read().len(), 5);
+
+        // 2. `todo_step`: start at 35%, verify +60 jump without step is rejected, then step cleanly to completed
+        let t1 = execute_tool_call(
+            &ToolCall {
+                id: "v2".into(),
+                name: "todo_step".into(),
+                arguments: json!({
+                    "id": "step-1",
+                    "title": "PTY VT100 parser doğrulaması",
+                    "status": "in_progress",
+                    "confidence": 35
+                }),
+            },
+            &ctx,
+            AgentRole::Coder,
+        )
+        .await;
+        assert!(!t1.is_error, "{}", t1.content);
+
+        let leap_err = execute_tool_call(
+            &ToolCall {
+                id: "v3".into(),
+                name: "todo_step".into(),
+                arguments: json!({
+                    "id": "step-1",
+                    "title": "PTY VT100 parser doğrulaması",
+                    "status": "completed",
+                    "confidence": 95
+                }),
+            },
+            &ctx,
+            AgentRole::Coder,
+        )
+        .await;
+        assert!(
+            leap_err.is_error,
+            "expected unverified jump without evidence to be rejected"
+        );
+        assert_eq!(ctx.todo_board.read().incomplete_count(), 1);
+
+        let t_mid = execute_tool_call(
+            &ToolCall {
+                id: "v4".into(),
+                name: "todo_step".into(),
+                arguments: json!({
+                    "id": "step-1",
+                    "title": "PTY VT100 parser doğrulaması",
+                    "status": "in_progress",
+                    "confidence": 70,
+                    "evidence": "birim testleri eklendi"
+                }),
+            },
+            &ctx,
+            AgentRole::Coder,
+        )
+        .await;
+        assert!(!t_mid.is_error, "{}", t_mid.content);
+
+        let t_done = execute_tool_call(
+            &ToolCall {
+                id: "v5".into(),
+                name: "todo_step".into(),
+                arguments: json!({
+                    "id": "step-1",
+                    "title": "PTY VT100 parser doğrulaması",
+                    "status": "completed",
+                    "confidence": 95,
+                    "evidence": "cargo test pty_pane: 100% başarılı"
+                }),
+            },
+            &ctx,
+            AgentRole::Coder,
+        )
+        .await;
+        assert!(!t_done.is_error, "{}", t_done.content);
+        assert_eq!(ctx.todo_board.read().incomplete_count(), 0);
+
+        // 3. `read_file` on a real PNG header returns rich image badge instead of binary error
+        let mut png_bytes = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // signature
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR chunk
+            0x00, 0x00, 0x02, 0x80, // width = 640
+            0x00, 0x00, 0x01, 0xE0, // height = 480
+        ];
+        png_bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        fs::write(ws.join("mockup.png"), &png_bytes).unwrap();
+        let img_res = execute_tool_call(
+            &ToolCall {
+                id: "v6".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "mockup.png" }),
+            },
+            &ctx,
+            AgentRole::Scout,
+        )
+        .await;
+        assert!(!img_res.is_error, "{}", img_res.content);
+        assert!(img_res.content.contains("640×480") || img_res.content.contains("640x480"));
+
+        // 4. `swarm_broadcast` + peer conflict warning on `write_file`
+        bus.record_file_activity("Tuğrul", "🦅", "src/shared.rs", vec!["X".into()], "edit_file");
+        let conflict_write = execute_tool_call(
+            &ToolCall {
+                id: "v7".into(),
+                name: "write_file".into(),
+                arguments: json!({ "path": "src/shared.rs", "content": "pub const X: u8 = 1;\n" }),
+            },
+            &ctx,
+            AgentRole::Coder,
+        )
+        .await;
+        assert!(!conflict_write.is_error);
+        assert!(conflict_write.content.contains("Tuğrul"));
+
+        // 5. `render_diagram` + `debug_tui`
+        let diag_res = execute_tool_call(
+            &ToolCall {
+                id: "v8".into(),
+                name: "render_diagram".into(),
+                arguments: json!({ "source": "flowchart LR\n  A[İstem] --> B[Korkut v2]" }),
+            },
+            &ctx,
+            AgentRole::Architect,
+        )
+        .await;
+        assert!(!diag_res.is_error);
+        assert!(diag_res.content.contains("Korkut v2"));
+
+        let dbg_res = execute_tool_call(
+            &ToolCall {
+                id: "v9".into(),
+                name: "debug_tui".into(),
+                arguments: json!({ "text": "\x1b[32mMerhaba\x1b[0m Dünya" }),
+            },
+            &ctx,
+            AgentRole::Verifier,
+        )
+        .await;
+        assert!(!dbg_res.is_error);
+        assert!(dbg_res.content.contains("Merhaba Dünya"));
+
         let _ = fs::remove_dir_all(&ws);
     }
 }

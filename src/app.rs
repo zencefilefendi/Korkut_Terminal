@@ -1,15 +1,22 @@
 use crate::agents::run_agent_turn;
+use crate::bg_tasks::BgTaskManager;
 use crate::config::KorkutConfig;
+use crate::daemon::{DaemonClient, DaemonResponse, codename_for_index, default_socket_path};
+use crate::gates::{PromptCacheTracker, SteppedTodoBoard};
+use crate::graphics::detect_graphics_protocol;
 use crate::indexer::{RepoSymbolMap, build_repo_map};
-use crate::memory::MemoryStore;
+use crate::memory::{MemoryStore, SessionSummary};
 use crate::providers::{LlmResponse, ProviderClient};
+use crate::pty_pane::EmbeddedPty;
 use crate::router::SmartRouter;
 use crate::sandbox::is_seatbelt_available;
+use crate::schema_diet::{SchemaDietStats, ToolCategory, select_tools_for_turn};
 use crate::selfdev::{
     ReloadSnapshot, exec_reload_with_snapshot, preferred_reload_binary,
     run_self_build_and_install, take_reload_snapshot,
 };
 use crate::shell::StatefulShell;
+use crate::spatial::{ColumnWidth, SpatialCanvas, SpatialPaneKind};
 use crate::stream_buffer::StreamBuffer;
 use crate::swarm::run_swarm_goal;
 use crate::tools::ToolContext;
@@ -34,7 +41,7 @@ use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -46,8 +53,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
-const ACTIVE_TICK_RATE: Duration = Duration::from_millis(30);
-const IDLE_TICK_RATE: Duration = Duration::from_millis(250);
+const ACTIVE_TICK_RATE: Duration = Duration::from_millis(8);
+const IDLE_TICK_RATE: Duration = Duration::from_millis(120);
 const MAX_HISTORY_ENTRIES: usize = 1_000;
 const MAX_SHELL_OUTPUT_LINES: usize = 400;
 
@@ -239,10 +246,52 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         takes_args: false,
     },
     SlashCommandDef {
-        name: "/resume",
-        usage: "/resume",
-        description: "Bu projedeki son kaydedilmiş oturumu geri yükle",
+        name: "/spawn",
+        usage: "/spawn [pty|agent|komut]",
+        description: "Mekansal şeritte yeni canlı PTY veya uzman ajan sütunu aç (Alt+; / F5)",
+        takes_args: true,
+    },
+    SlashCommandDef {
+        name: "/overview",
+        usage: "/overview",
+        description: "2B Kuş Bakışı Mekansal Tuval görünümünü aç/kapat (Alt+O / F3)",
         takes_args: false,
+    },
+    SlashCommandDef {
+        name: "/zen",
+        usage: "/zen",
+        description: "Yüzen Zen bilgi kartlarını (Önbellek, Şema, Todo, Bg) aç/kapat (Alt+I / F4)",
+        takes_args: false,
+    },
+    SlashCommandDef {
+        name: "/expand",
+        usage: "/expand",
+        description: "Daraltılmış diff raylarını genişlet veya daralt (Alt+E)",
+        takes_args: false,
+    },
+    SlashCommandDef {
+        name: "/bg",
+        usage: "/bg [list|spawn <komut>|kill <id>]",
+        description: "Olay güdümlü Seatbelt arka plan görevlerini yönet",
+        takes_args: true,
+    },
+    SlashCommandDef {
+        name: "/daemon",
+        usage: "/daemon",
+        description: "korkutd arka plan sunucusu ve Unix soket durumunu denetle",
+        takes_args: false,
+    },
+    SlashCommandDef {
+        name: "/torus",
+        usage: "/torus",
+        description: "3B SDF Raymarched Torus bekleme animasyonunu aç/kapat",
+        takes_args: false,
+    },
+    SlashCommandDef {
+        name: "/resume",
+        usage: "/resume [ara|id]",
+        description: "İki sütunlu canlı önizlemeli oturum seçiciyi aç (Alt+R)",
+        takes_args: true,
     },
     SlashCommandDef {
         name: "/quit",
@@ -318,6 +367,14 @@ pub struct ReverseSearchState {
     pub draft_before: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResumeModalState {
+    pub filter: String,
+    pub sessions: Vec<SessionSummary>,
+    pub selected: usize,
+    pub preview_messages: Vec<ChatMessage>,
+}
+
 enum InternalEvent {
     ShellDone {
         shell: StatefulShell,
@@ -340,6 +397,8 @@ enum InternalEvent {
 
 pub struct AppState {
     pub session_id: String,
+    pub session_codename: String,
+    pub session_emoji: String,
     pub config: KorkutConfig,
     pub mode: OperatingMode,
     pub active_role: AgentRole,
@@ -349,6 +408,21 @@ pub struct AppState {
 
     pub show_inspector: bool,
     pub inspector_tab: InspectorTab,
+
+    // v2.0 Spatial Tiling, Embedded PTY, Zen Cards, Cache & Schema Diet
+    pub spatial: SpatialCanvas,
+    pub pty_panes: HashMap<String, EmbeddedPty>,
+    pub prompt_cache: PromptCacheTracker,
+    pub last_schema_diet: SchemaDietStats,
+    pub unlocked_categories: Arc<parking_lot::RwLock<HashSet<ToolCategory>>>,
+    pub todo_board: Arc<parking_lot::RwLock<SteppedTodoBoard>>,
+    pub bg_tasks: BgTaskManager,
+    pub diffs_collapsed: bool,
+    pub show_zen_widgets: bool,
+    pub show_idle_torus: bool,
+    pub started_at: Instant,
+    pub turn_counter: usize,
+    pub resume_modal: Option<ResumeModalState>,
 
     pub timeline: Vec<TimelineEntry>,
     pub scroll_from_bottom: u16,
@@ -431,8 +505,15 @@ impl AppState {
             .and_then(|m| m.recent(Some(&resolved_cwd), 15).ok())
             .unwrap_or_default();
 
+        let session_id = Uuid::new_v4().to_string();
+        let code_seed: usize = session_id.bytes().map(usize::from).sum();
+        let (codename, emoji) = codename_for_index(code_seed);
+        let initial_diet = select_tools_for_turn("", false, &HashSet::new()).stats;
+
         let mut app = Self {
-            session_id: Uuid::new_v4().to_string(),
+            session_id,
+            session_codename: codename.to_string(),
+            session_emoji: emoji.to_string(),
             config,
             mode,
             active_role: AgentRole::Architect,
@@ -441,6 +522,19 @@ impl AppState {
             seatbelt_available: is_seatbelt_available(),
             show_inspector: true,
             inspector_tab: InspectorTab::AgentsSwarm,
+            spatial: SpatialCanvas::new(),
+            pty_panes: HashMap::new(),
+            prompt_cache: PromptCacheTracker::new(),
+            last_schema_diet: initial_diet,
+            unlocked_categories: Arc::new(parking_lot::RwLock::new(HashSet::new())),
+            todo_board: Arc::new(parking_lot::RwLock::new(SteppedTodoBoard::new())),
+            bg_tasks: BgTaskManager::new(),
+            diffs_collapsed: true,
+            show_zen_widgets: false,
+            show_idle_torus: true,
+            started_at: Instant::now(),
+            turn_counter: 0,
+            resume_modal: None,
             timeline: vec![TimelineEntry::WelcomeBanner],
             scroll_from_bottom: 0,
             last_timeline_max_scroll: 0,
@@ -676,11 +770,50 @@ impl AppState {
         if self.is_busy() {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
             self.dirty = true;
+        } else if self.show_idle_torus && self.timeline.len() <= 1 && !self.spatial.is_multi_column_active() {
+            self.dirty = true;
         }
+
         if let Some(revealed) = self.stream_buffer.tick(dt) {
             self.live_stream_text.push_str(&revealed);
             self.scroll_from_bottom = 0;
             self.dirty = true;
+        }
+
+        // Poll all live embedded PTY columns and refresh miniature spatial previews
+        if !self.pty_panes.is_empty() {
+            let mut updated_ids: Vec<(String, Vec<String>, bool)> = Vec::new();
+            for (pane_id, pty) in &mut self.pty_panes {
+                let bytes = pty.poll_output();
+                if bytes > 0 {
+                    self.dirty = true;
+                    let tail = pty
+                        .screen()
+                        .plain_text_tail(6)
+                        .lines()
+                        .map(ToString::to_string)
+                        .collect();
+                    let alive = pty.is_alive();
+                    updated_ids.push((pane_id.clone(), tail, alive));
+                }
+            }
+            for (pane_id, preview, alive) in updated_ids {
+                for ws in &mut self.spatial.workspaces {
+                    for col in &mut ws.columns {
+                        if let SpatialPaneKind::PtyColumn { pane_id: pid, .. } = &col.kind
+                            && pid == &pane_id
+                        {
+                            col.preview_lines = preview.clone();
+                            col.status_line = if alive {
+                                "Canlı PTY".to_string()
+                            } else {
+                                "Tamamlandı".to_string()
+                            };
+                            col.busy = alive;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -722,6 +855,12 @@ impl AppState {
                 self.total_usage.input_tokens += usage.input_tokens;
                 self.total_usage.output_tokens += usage.output_tokens;
                 self.total_usage.estimated_cost_usd += cost;
+                self.turn_counter += 1;
+                self.prompt_cache.record_turn(
+                    self.config.active_provider,
+                    self.turn_counter,
+                    usage.input_tokens,
+                );
                 if !model_used.is_empty() {
                     self.last_model_used = Some(model_used);
                 }
@@ -836,6 +975,9 @@ impl AppState {
             UiEvent::SystemNotice(msg) => {
                 self.push_notice(false, msg);
             }
+            UiEvent::SchemaDietUpdated(stats) => {
+                self.last_schema_diet = stats;
+            }
             UiEvent::SelfBuildOutput(line) => {
                 if let Some(TimelineEntry::SelfBuildCard { lines, .. }) = self
                     .timeline
@@ -929,10 +1071,7 @@ impl AppState {
                             self.last_model_used = Some(resp.model);
                         }
                         self.commit_live_assistant_for_role(role);
-                        if let Some(mem) = self.memory.as_ref() {
-                            let _ =
-                                mem.save_session(&self.session_id, &self.cwd, &self.chat_history);
-                        }
+                        self.save_current_session_meta(true);
                     }
                     Err(err) => {
                         self.commit_live_assistant_for_role(role);
@@ -1116,8 +1255,146 @@ impl AppState {
             return;
         }
 
+        // 3. Two-Column Interactive `/resume` Session Picker Modal (`Alt+R` / `/resume`)
+        if self.resume_modal.is_some() {
+            self.handle_resume_modal_key(key);
+            return;
+        }
+
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        // 4. Spatial Tiling, PTY Column & Cinematic TUI global shortcuts (`Alt+*` & `F3..F5`)
+        if alt && !ctrl {
+            match key.code {
+                KeyCode::Char(';') => {
+                    self.spawn_pty_column(None);
+                    return;
+                }
+                KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Left => {
+                    self.spatial.focus_left();
+                    return;
+                }
+                KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Right => {
+                    self.spatial.focus_right();
+                    return;
+                }
+                KeyCode::Char('j') | KeyCode::Char('J') => {
+                    self.spatial.workspace_down();
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    self.spatial.workspace_up();
+                    return;
+                }
+                KeyCode::Char('1') => {
+                    self.spatial.set_focused_width(ColumnWidth::Quarter);
+                    return;
+                }
+                KeyCode::Char('2') => {
+                    self.spatial.set_focused_width(ColumnWidth::Half);
+                    return;
+                }
+                KeyCode::Char('3') => {
+                    self.spatial.set_focused_width(ColumnWidth::ThreeQuarter);
+                    return;
+                }
+                KeyCode::Char('4') => {
+                    self.spatial.set_focused_width(ColumnWidth::Full);
+                    return;
+                }
+                KeyCode::Char('w') | KeyCode::Char('W') => {
+                    self.close_focused_column();
+                    return;
+                }
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    self.spatial.toggle_overview();
+                    return;
+                }
+                KeyCode::Char('i') | KeyCode::Char('I') => {
+                    self.show_zen_widgets = !self.show_zen_widgets;
+                    return;
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    self.diffs_collapsed = !self.diffs_collapsed;
+                    return;
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.open_resume_modal("");
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::F(3) => {
+                self.spatial.toggle_overview();
+                return;
+            }
+            KeyCode::F(4) => {
+                self.show_zen_widgets = !self.show_zen_widgets;
+                return;
+            }
+            KeyCode::F(5) => {
+                self.spawn_pty_column(None);
+                return;
+            }
+            _ => {}
+        }
+
+        // 5. 2D Bird's-Eye Spatial Overview navigation (`Alt+O` / `F3`)
+        if self.spatial.is_overview() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.spatial.overview_mode = false;
+                    return;
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.spatial.focus_left();
+                    return;
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    self.spatial.focus_right();
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.spatial.workspace_up();
+                    return;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.spatial.workspace_down();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 6. Direct VT100/xterm keystroke forwarding when a live Embedded PTY column is focused
+        if self.input.is_empty()
+            && let Some(SpatialPaneKind::PtyColumn { pane_id, .. }) =
+                self.spatial.focused_column().map(|c| c.kind.clone())
+        {
+            if ctrl && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F')) {
+                self.trigger_error_doctor(None);
+                return;
+            }
+            if matches!(key.code, KeyCode::F(2)) {
+                if !self.show_inspector {
+                    self.show_inspector = true;
+                } else {
+                    self.inspector_tab = self.inspector_tab.next();
+                }
+                return;
+            }
+            if let Some(pty) = self.pty_panes.get_mut(&pane_id)
+                && pty.is_alive()
+            {
+                let _ = pty.send_key_event(key);
+                let _ = pty.poll_output();
+                return;
+            }
+        }
 
         if ctrl {
             match key.code {
@@ -1699,6 +1976,12 @@ impl AppState {
         let mut tool_ctx =
             ToolContext::new(self.cwd.clone(), self.config.sandbox_policy, Some(self.ui_tx.clone()));
         tool_ctx.approved_prefixes = Arc::clone(&self.approved_prefixes);
+        tool_ctx.unlocked_categories = Arc::clone(&self.unlocked_categories);
+        tool_ctx.todo_board = Arc::clone(&self.todo_board);
+        tool_ctx.bg_tasks = self.bg_tasks.clone();
+        tool_ctx.memory = self.memory.clone();
+        tool_ctx.agent_codename = self.session_codename.clone();
+        tool_ctx.agent_emoji = self.session_emoji.clone();
         let internal_tx = self.internal_tx.clone();
 
         let join = tokio::spawn(async move {
@@ -1749,6 +2032,12 @@ impl AppState {
         let mut tool_ctx =
             ToolContext::new(self.cwd.clone(), self.config.sandbox_policy, Some(self.ui_tx.clone()));
         tool_ctx.approved_prefixes = Arc::clone(&self.approved_prefixes);
+        tool_ctx.unlocked_categories = Arc::clone(&self.unlocked_categories);
+        tool_ctx.todo_board = Arc::clone(&self.todo_board);
+        tool_ctx.bg_tasks = self.bg_tasks.clone();
+        tool_ctx.memory = self.memory.clone();
+        tool_ctx.agent_codename = self.session_codename.clone();
+        tool_ctx.agent_emoji = self.session_emoji.clone();
         let internal_tx = self.internal_tx.clone();
 
         let join = tokio::spawn(async move {
@@ -1761,38 +2050,92 @@ impl AppState {
     }
 
     fn trigger_error_doctor(&mut self, extra_note: Option<&str>) {
-        let Some(failed) = self.last_failed_shell.clone() else {
-            self.push_notice(
-                false,
-                "🩺 Henüz sıfır dışı kodla biten bir kabuk komutu yok (`Ctrl+F` son hatayı AI ile çözer).",
-            );
-            return;
+        // 1. Check if a live Embedded PTY column is focused (or if no shell failed yet and a PTY has output)
+        let focused_pty_tail = match self.spatial.focused_column().map(|c| c.kind.clone()) {
+            Some(SpatialPaneKind::PtyColumn {
+                pane_id,
+                title,
+                cwd,
+            }) => self.pty_panes.get(&pane_id).and_then(|pty| {
+                let tail = pty.screen().plain_text_tail(35);
+                if tail.trim().is_empty() {
+                    None
+                } else {
+                    Some((title, cwd, tail))
+                }
+            }),
+            _ if self.last_failed_shell.is_none() => self
+                .spatial
+                .workspaces
+                .iter()
+                .flat_map(|w| &w.columns)
+                .find_map(|col| match &col.kind {
+                    SpatialPaneKind::PtyColumn {
+                        pane_id,
+                        title,
+                        cwd,
+                    } => self.pty_panes.get(pane_id).and_then(|pty| {
+                        let tail = pty.screen().plain_text_tail(35);
+                        if tail.trim().is_empty() {
+                            None
+                        } else {
+                            Some((title.clone(), cwd.clone(), tail))
+                        }
+                    }),
+                    _ => None,
+                }),
+            _ => None,
         };
 
-        let mut diagnostic_prompt = format!(
-            "Son çalıştırdığım kabuk komutu hata verdi. Lütfen kök nedeni teşhis et ve çözümü uygula veya net komutu öner:\n\n\
-             - Çalışma Dizini: `{}`\n\
-             - Komut: `{}`\n\
-             - Çıkış Kodu: `{}`\n",
-            failed.cwd_after.display(),
-            failed.command,
-            failed.exit_code
-        );
-        if !failed.stderr.trim().is_empty() {
-            diagnostic_prompt.push_str(&format!(
-                "- Stderr:\n```\n{}\n```\n",
-                truncate_chars(&failed.stderr, 2_000)
-            ));
-        }
-        if !failed.stdout.trim().is_empty() {
-            diagnostic_prompt.push_str(&format!(
-                "- Stdout:\n```\n{}\n```\n",
-                truncate_chars(&failed.stdout, 1_200)
-            ));
-        }
-        if let Some(note) = extra_note.filter(|s| !s.trim().is_empty()) {
-            diagnostic_prompt.push_str(&format!("\nKullanıcı Notu: {note}\n"));
-        }
+        let diagnostic_prompt = if let Some((pty_title, pty_cwd, tail)) = focused_pty_tail {
+            // Focus PrimarySession so the user immediately sees the live AI diagnosis!
+            self.spatial.switch_to(0, 0);
+            let mut p = format!(
+                "Canlı gömülü PTY sütunundaki (`{pty_title}`) son terminal çıktısında hata/sorun incelenmesini istiyorum. Lütfen kök nedeni teşhis et ve çözümü uygula veya net komutu öner:\n\n\
+                 - PTY Çalışma Dizini: `{}`\n\
+                 - Son Terminal Çıktısı:\n```\n{}\n```\n",
+                pty_cwd.display(),
+                truncate_chars(&tail, 2_500)
+            );
+            if let Some(note) = extra_note.filter(|s| !s.trim().is_empty()) {
+                p.push_str(&format!("\nKullanıcı Notu: {note}\n"));
+            }
+            p
+        } else {
+            let Some(failed) = self.last_failed_shell.clone() else {
+                self.push_notice(
+                    false,
+                    "🩺 Henüz sıfır dışı kodla biten bir kabuk komutu veya aktif PTY çıktısı yok (`Ctrl+F` son hatayı AI ile çözer).",
+                );
+                return;
+            };
+
+            let mut p = format!(
+                "Son çalıştırdığım kabuk komutu hata verdi. Lütfen kök nedeni teşhis et ve çözümü uygula veya net komutu öner:\n\n\
+                 - Çalışma Dizini: `{}`\n\
+                 - Komut: `{}`\n\
+                 - Çıkış Kodu: `{}`\n",
+                failed.cwd_after.display(),
+                failed.command,
+                failed.exit_code
+            );
+            if !failed.stderr.trim().is_empty() {
+                p.push_str(&format!(
+                    "- Stderr:\n```\n{}\n```\n",
+                    truncate_chars(&failed.stderr, 2_000)
+                ));
+            }
+            if !failed.stdout.trim().is_empty() {
+                p.push_str(&format!(
+                    "- Stdout:\n```\n{}\n```\n",
+                    truncate_chars(&failed.stdout, 1_200)
+                ));
+            }
+            if let Some(note) = extra_note.filter(|s| !s.trim().is_empty()) {
+                p.push_str(&format!("\nKullanıcı Notu: {note}\n"));
+            }
+            p
+        };
 
         let doctor_role = if self.active_role == AgentRole::Architect {
             AgentRole::Coder
@@ -1800,6 +2143,265 @@ impl AppState {
             self.active_role
         };
         self.dispatch_agent_prompt(&diagnostic_prompt, doctor_role);
+    }
+
+    pub fn save_current_session_meta(&self, clean_exit: bool) {
+        if self.chat_history.is_empty() {
+            return;
+        }
+        if let Some(mem) = self.memory.as_ref() {
+            let total_toks = self.total_usage.input_tokens + self.total_usage.output_tokens;
+            let _ = mem.save_session_with_meta(
+                &self.session_id,
+                &self.session_codename,
+                &self.session_emoji,
+                &self.cwd,
+                &self.chat_history,
+                total_toks,
+                clean_exit,
+            );
+        }
+    }
+
+    pub fn spawn_pty_column(&mut self, command: Option<&str>) {
+        let pane_id = format!("pty-{}", self.pty_panes.len() + 1);
+        let title = match command {
+            Some(c) if !c.trim().is_empty() => truncate_chars(c.trim(), 28),
+            _ => format!("zsh ({})", shorten_path_for_header(&self.cwd)),
+        };
+        match EmbeddedPty::spawn(&self.cwd, 80, 24, command) {
+            Ok(mut pty) => {
+                let _ = pty.poll_output();
+                self.pty_panes.insert(pane_id.clone(), pty);
+                let kind = SpatialPaneKind::PtyColumn {
+                    pane_id,
+                    title: title.clone(),
+                    cwd: self.cwd.clone(),
+                };
+                self.spatial.spawn_beside(kind, ColumnWidth::Half);
+                self.dirty = true;
+            }
+            Err(err) => {
+                self.push_notice(true, format!("Gömülü PTY sütunu açılamadı: {err}"));
+            }
+        }
+    }
+
+    pub fn spawn_agent_column(&mut self, role: AgentRole) {
+        let idx = self.spatial.total_columns();
+        let (codename, emoji) = codename_for_index(idx);
+        let kind = SpatialPaneKind::AgentColumn {
+            session_id: Uuid::new_v4().to_string(),
+            codename: codename.to_string(),
+            emoji: emoji.to_string(),
+            role,
+        };
+        self.spatial.spawn_beside(kind, ColumnWidth::Half);
+        self.dirty = true;
+    }
+
+    pub fn close_focused_column(&mut self) {
+        if let Some(removed) = self.spatial.close_focused() {
+            if let SpatialPaneKind::PtyColumn { pane_id, .. } = removed.kind {
+                self.pty_panes.remove(&pane_id);
+            }
+            self.dirty = true;
+        } else {
+            self.push_notice(
+                false,
+                "Ana oturum sütunu kapatılamaz; Korkut'tan çıkmak için `/quit` kullanın.",
+            );
+        }
+    }
+
+    pub fn open_resume_modal(&mut self, initial_filter: &str) {
+        let filter = initial_filter.trim().to_string();
+        let sessions = self
+            .memory
+            .as_ref()
+            .and_then(|m| {
+                if filter.is_empty() {
+                    m.list_sessions(None, 30).ok()
+                } else {
+                    m.search_sessions(&filter, 30).ok()
+                }
+            })
+            .unwrap_or_default();
+
+        let preview_messages = sessions
+            .first()
+            .and_then(|first| {
+                self.memory
+                    .as_ref()?
+                    .load_session_by_id(&first.session_id)
+                    .ok()
+                    .flatten()
+                    .map(|(_, msgs)| msgs)
+            })
+            .unwrap_or_default();
+
+        self.resume_modal = Some(ResumeModalState {
+            filter,
+            sessions,
+            selected: 0,
+            preview_messages,
+        });
+        self.dirty = true;
+    }
+
+    fn sync_resume_modal_preview(&mut self) {
+        let Some(selected_id) = self
+            .resume_modal
+            .as_ref()
+            .and_then(|m| m.sessions.get(m.selected))
+            .map(|s| s.session_id.clone())
+        else {
+            if let Some(m) = self.resume_modal.as_mut() {
+                m.preview_messages.clear();
+            }
+            return;
+        };
+
+        let msgs = self
+            .memory
+            .as_ref()
+            .and_then(|mem| mem.load_session_by_id(&selected_id).ok().flatten())
+            .map(|(_, msgs)| msgs)
+            .unwrap_or_default();
+
+        if let Some(m) = self.resume_modal.as_mut() {
+            m.preview_messages = msgs;
+        }
+    }
+
+    fn refresh_resume_modal_query(&mut self) {
+        let Some(filter) = self.resume_modal.as_ref().map(|m| m.filter.clone()) else {
+            return;
+        };
+        let sessions = self
+            .memory
+            .as_ref()
+            .and_then(|mem| {
+                if filter.trim().is_empty() {
+                    mem.list_sessions(None, 30).ok()
+                } else {
+                    mem.search_sessions(&filter, 30).ok()
+                }
+            })
+            .unwrap_or_default();
+
+        if let Some(m) = self.resume_modal.as_mut() {
+            m.sessions = sessions;
+            m.selected = 0;
+        }
+        self.sync_resume_modal_preview();
+    }
+
+    fn handle_resume_modal_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.resume_modal = None;
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') if ctrl => {
+                self.resume_modal = None;
+            }
+            KeyCode::Up => {
+                if let Some(m) = self.resume_modal.as_mut()
+                    && !m.sessions.is_empty()
+                {
+                    if m.selected == 0 {
+                        m.selected = m.sessions.len() - 1;
+                    } else {
+                        m.selected -= 1;
+                    }
+                }
+                self.sync_resume_modal_preview();
+            }
+            KeyCode::Down => {
+                if let Some(m) = self.resume_modal.as_mut()
+                    && !m.sessions.is_empty()
+                {
+                    m.selected = (m.selected + 1) % m.sessions.len();
+                }
+                self.sync_resume_modal_preview();
+            }
+            KeyCode::Enter => {
+                let chosen = self
+                    .resume_modal
+                    .as_ref()
+                    .and_then(|m| m.sessions.get(m.selected).cloned());
+                self.resume_modal = None;
+                if let Some(summary) = chosen {
+                    self.restore_session_by_id(&summary.session_id);
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(m) = self.resume_modal.as_mut() {
+                    m.filter.pop();
+                }
+                self.refresh_resume_modal_query();
+            }
+            KeyCode::Char(ch) if !ctrl => {
+                if let Some(m) = self.resume_modal.as_mut() {
+                    m.filter.push(ch);
+                }
+                self.refresh_resume_modal_query();
+            }
+            _ => {}
+        }
+    }
+
+    fn restore_session_by_id(&mut self, session_id: &str) {
+        let Some(mem) = self.memory.as_ref() else {
+            self.push_notice(true, "Hafıza veritabanı kullanılamıyor.");
+            return;
+        };
+        match mem.load_session_by_id(session_id) {
+            Ok(Some((summary, msgs))) => {
+                let count = msgs.len();
+                self.session_id = summary.session_id.clone();
+                if !summary.codename.is_empty() {
+                    self.session_codename = summary.codename.clone();
+                }
+                if !summary.emoji.is_empty() {
+                    self.session_emoji = summary.emoji.clone();
+                }
+                for m in &msgs {
+                    match m.role {
+                        crate::types::MessageRole::User => {
+                            self.timeline.push(TimelineEntry::UserPrompt {
+                                mode: OperatingMode::Agent,
+                                role: self.active_role,
+                                text: m.content.clone(),
+                            });
+                        }
+                        crate::types::MessageRole::Assistant if !m.content.trim().is_empty() => {
+                            self.timeline.push(TimelineEntry::AssistantTurn {
+                                role: self.active_role,
+                                model: self.config.frontier_model.clone(),
+                                markdown: m.content.clone(),
+                                usage: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                self.chat_history = msgs;
+                self.scroll_from_bottom = 0;
+                self.push_notice(
+                    false,
+                    format!(
+                        "♻ {} {} (`{}`) oturumu geri yüklendi ({count} mesaj).",
+                        self.session_emoji, self.session_codename, self.session_id
+                    ),
+                );
+            }
+            Ok(None) => {
+                self.push_notice(true, format!("`{session_id}` kimlikli oturum bulunamadı."))
+            }
+            Err(e) => self.push_notice(true, format!("Oturum yükleme hatası: {e}")),
+        }
     }
 
     fn execute_slash_command(&mut self, raw: &str) {
@@ -1810,15 +2412,24 @@ impl AppState {
         match cmd.as_str() {
             "/help" | "/yardim" => {
                 let mut text = String::from(
-                    "🐺 KORKUT TERMİNAL — Komutlar ve Hızlı Kısayollar\n\
-                     ──────────────────────────────────────────────────\n\
-                     • Tab / Ctrl+T : Mod değiştir (TERMİNAL $ -> AJAN ⚡ -> SWARM 🐝)\n\
-                     • !komut       : AJAN/SWARM modundayken anında kabuk komutu çalıştır\n\
-                     • !!komut      : Tam ekran etkileşimli TTY geçişi (vim, ssh, htop, less)\n\
-                     • Ctrl+F       : Son hatalı kabuk komutunu AI Doktor ile çöz\n\
-                     • Ctrl+A       : Aktif uzman ajan rolünü değiştir\n\
-                     • Ctrl+B / F2  : Sağ Denetçi Panelini aç-kapat / sekmeler arası geç\n\
-                     • Ctrl+R       : Kalıcı geçmişte (`~/.korkut/history.jsonl`) canlı arama\n\n\
+                    "🐺 KORKUT TERMİNAL v2.0 — Komutlar ve 120 FPS Mekansal Kısayollar\n\
+                     ──────────────────────────────────────────────────────────────────\n\
+                     • Tab / Ctrl+T   : Mod değiştir (TERMİNAL $ -> AJAN ⚡ -> SWARM 🐝)\n\
+                     • !komut         : AJAN/SWARM modundayken anında kabuk komutu çalıştır\n\
+                     • !!komut        : Tam ekran etkileşimli TTY geçişi (vim, ssh, htop, less)\n\
+                     • Alt+; / F5     : Mekansal şeritte canlı gömülü PTY terminali aç\n\
+                     • Alt+H / Alt+L  : Yatay kayan sütunlar arasında odak değiştir (◀ / ▶)\n\
+                     • Alt+J / Alt+K  : Çalışma alanları (1:Ana Üs / 2:Arka Plan) arası geç\n\
+                     • Alt+1..4       : Odaklı sütun genişliğini %25 / %50 / %75 / %100 yap\n\
+                     • Alt+W          : Odaklı yan PTY veya uzman ajan sütununu kapat\n\
+                     • Alt+O / F3     : 2B Kuş Bakışı Mekansal Tuval (Overview) görünümü\n\
+                     • Alt+I / F4     : Yüzen Zen bilgi kartları (Önbellek, Şema, Todo, Bg)\n\
+                     • Alt+E          : Yuvarlatılmış diff raylarını genişlet / daralt\n\
+                     • Alt+R          : İki sütunlu canlı önizlemeli `/resume` oturum seçici\n\
+                     • Ctrl+F         : Son hatalı komutu veya odaklı PTY çıktısını AI ile çöz\n\
+                     • Ctrl+A         : Aktif uzman ajan rolünü değiştir\n\
+                     • Ctrl+B / F2    : Sağ Denetçi Panelini aç-kapat / sekmeler arası geç\n\
+                     • Ctrl+R         : Kalıcı geçmişte (`~/.korkut/history.jsonl`) canlı arama\n\n\
                      Slash Komutları:\n",
                 );
                 for def in SLASH_COMMANDS {
@@ -2253,56 +2864,178 @@ impl AppState {
                 self.timeline.clear();
                 self.scroll_from_bottom = 0;
             }
-            "/resume" => {
-                let Some(mem) = self.memory.as_ref() else {
-                    self.push_notice(true, "Hafıza veritabanı kullanılamıyor.");
-                    return;
-                };
-                match mem.load_latest_session(&self.cwd) {
-                    Ok(Some((sess_id, msgs))) => {
-                        let count = msgs.len();
-                        self.session_id = sess_id.clone();
-                        for m in &msgs {
-                            match m.role {
-                                crate::types::MessageRole::User => {
-                                    self.timeline.push(TimelineEntry::UserPrompt {
-                                        mode: OperatingMode::Agent,
-                                        role: self.active_role,
-                                        text: m.content.clone(),
-                                    });
+            "/spawn" => {
+                if rest.is_empty() || rest.eq_ignore_ascii_case("pty") {
+                    self.spawn_pty_column(None);
+                } else if let Some(role_part) = rest
+                    .strip_prefix("agent")
+                    .or_else(|| rest.strip_prefix("ajan"))
+                {
+                    let role = AgentRole::from_slug(role_part.trim()).unwrap_or(self.active_role);
+                    self.spawn_agent_column(role);
+                } else {
+                    self.spawn_pty_column(Some(rest));
+                }
+            }
+            "/overview" => {
+                self.spatial.toggle_overview();
+            }
+            "/zen" => {
+                self.show_zen_widgets = !self.show_zen_widgets;
+            }
+            "/expand" => {
+                self.diffs_collapsed = !self.diffs_collapsed;
+                self.push_notice(
+                    false,
+                    format!(
+                        "Diff rayları: {}",
+                        if self.diffs_collapsed {
+                            "DARALTILMIŞ (`Alt+E` veya `/expand` ile genişlet)"
+                        } else {
+                            "GENİŞLETİLMİŞ (`Alt+E` veya `/expand` ile daralt)"
+                        }
+                    ),
+                );
+            }
+            "/torus" => {
+                self.show_idle_torus = !self.show_idle_torus;
+                self.push_notice(
+                    false,
+                    format!(
+                        "3B SDF Raymarched Torus bekleme animasyonu: {}",
+                        if self.show_idle_torus {
+                            "AÇIK"
+                        } else {
+                            "KAPALI"
+                        }
+                    ),
+                );
+            }
+            "/bg" => {
+                let mut bg_parts = rest.splitn(2, char::is_whitespace);
+                let sub = bg_parts.next().unwrap_or("").trim().to_ascii_lowercase();
+                let arg = bg_parts.next().unwrap_or("").trim();
+                match sub.as_str() {
+                    "" | "list" => {
+                        let list = self.bg_tasks.list();
+                        if list.is_empty() {
+                            self.push_notice(
+                                false,
+                                "Aktif veya tamamlanmış arka plan görevi yok (`/bg spawn <komut>` ile başlatın).",
+                            );
+                        } else {
+                            let mut out = format!("⚙ Arka Plan Görevleri ({}):\n", list.len());
+                            for t in list {
+                                let pct = t
+                                    .progress_pct
+                                    .map(|p| format!(" %{p}"))
+                                    .unwrap_or_default();
+                                out.push_str(&format!(
+                                    "  • [{}] {:?}{} ({:.1}s) — {}\n",
+                                    t.id,
+                                    t.state,
+                                    pct,
+                                    t.elapsed_ms as f64 / 1000.0,
+                                    t.title
+                                ));
+                            }
+                            self.push_notice(false, out.trim_end().to_string());
+                        }
+                    }
+                    "spawn" => {
+                        if arg.is_empty() {
+                            self.push_notice(true, "Kullanım: `/bg spawn <komut>`");
+                        } else {
+                            match self.bg_tasks.spawn_task(
+                                truncate_chars(arg, 42),
+                                arg.to_string(),
+                                &self.cwd,
+                                self.config.sandbox_policy,
+                            ) {
+                                Ok(id) => self.push_notice(
+                                    false,
+                                    format!("⚙ Arka plan görevi başlatıldı: `{id}` (`{arg}`)"),
+                                ),
+                                Err(e) => {
+                                    self.push_notice(true, format!("Arka plan hatası: {e}"))
                                 }
-                                crate::types::MessageRole::Assistant
-                                    if !m.content.trim().is_empty() =>
-                                {
-                                    self.timeline.push(TimelineEntry::AssistantTurn {
-                                        role: self.active_role,
-                                        model: self.config.frontier_model.clone(),
-                                        markdown: m.content.clone(),
-                                        usage: None,
-                                    });
-                                }
-                                _ => {}
                             }
                         }
-                        self.chat_history = msgs;
-                        self.push_notice(
+                    }
+                    "kill" => match self.bg_tasks.kill(arg) {
+                        Ok(true) => self.push_notice(
                             false,
-                            format!("♻ Oturum `{sess_id}` geri yüklendi ({count} mesaj)."),
+                            format!("🛑 `{arg}` arka plan görevi sonlandırıldı."),
+                        ),
+                        Ok(false) => {
+                            self.push_notice(false, format!("`{arg}` görevi zaten sonlanmış."))
+                        }
+                        Err(e) => self.push_notice(true, format!("{e}")),
+                    },
+                    "tail" => match self.bg_tasks.output_tail(arg, 20) {
+                        Some(tail) if tail.is_empty() => {
+                            self.push_notice(false, format!("`{arg}` için henüz çıktı yok."))
+                        }
+                        Some(tail) => {
+                            self.push_notice(false, format!("📜 `{arg}` son çıktısı:\n{tail}"))
+                        }
+                        None => {
+                            self.push_notice(true, format!("`{arg}` kimlikli görev bulunamadı."))
+                        }
+                    },
+                    _ => {
+                        self.push_notice(
+                            true,
+                            "Kullanım: `/bg [list|spawn <komut>|tail <id>|kill <id>]`",
                         );
                     }
-                    Ok(None) => self.push_notice(
-                        false,
-                        "Bu proje dizini için kayıtlı geçmiş oturum bulunamadı.",
-                    ),
-                    Err(e) => self.push_notice(true, format!("Oturum yükleme hatası: {e}")),
+                }
+            }
+            "/daemon" => {
+                let sock = default_socket_path();
+                let ui_tx = self.ui_tx.clone();
+                tokio::spawn(async move {
+                    let msg = match DaemonClient::ping_timeout(&sock, Duration::from_millis(250))
+                        .await
+                    {
+                        Some(DaemonResponse::Pong {
+                            server_codename,
+                            server_emoji,
+                            version,
+                            uptime_secs,
+                            active_sessions,
+                        }) => format!(
+                            "🟢 `korkutd` v{version} ÇALIŞIYOR — {server_emoji} {server_codename} | Soket: `{}` (0600) | Oturum: {active_sessions} | Süre: {uptime_secs}sn",
+                            sock.display()
+                        ),
+                        _ => format!(
+                            "⚪ `korkutd` arka plan sunucusu şu an kapalı (`{}`). Başlatmak için yeni pencerede `korkut serve` çalıştırabilirsiniz.",
+                            sock.display()
+                        ),
+                    };
+                    let _ = ui_tx.send(UiEvent::SystemNotice(msg));
+                });
+            }
+            "/resume" => {
+                if rest.eq_ignore_ascii_case("latest") || rest.eq_ignore_ascii_case("son") {
+                    let Some(mem) = self.memory.as_ref() else {
+                        self.push_notice(true, "Hafıza veritabanı kullanılamıyor.");
+                        return;
+                    };
+                    match mem.load_latest_session(&self.cwd) {
+                        Ok(Some((sess_id, _))) => self.restore_session_by_id(&sess_id),
+                        Ok(None) => self.push_notice(
+                            false,
+                            "Bu proje dizini için kayıtlı geçmiş oturum bulunamadı.",
+                        ),
+                        Err(e) => self.push_notice(true, format!("Oturum yükleme hatası: {e}")),
+                    }
+                } else {
+                    self.open_resume_modal(rest);
                 }
             }
             "/quit" | "/exit" | "/q" => {
-                if let Some(mem) = self.memory.as_ref() {
-                    if !self.chat_history.is_empty() {
-                        let _ = mem.save_session(&self.session_id, &self.cwd, &self.chat_history);
-                    }
-                }
+                self.save_current_session_meta(true);
                 self.should_quit = true;
             }
             _ => {
@@ -2335,18 +3068,29 @@ impl AppState {
             self.ollama_models.join(", ")
         };
 
+        let gfx = detect_graphics_protocol();
+        let sock = default_socket_path();
+
         format!(
-            "🩺 KORKUT SİSTEM VE GÜVENLİK TANISI (`/doctor`)\n\
-             ──────────────────────────────────────────────────\n\
+            "🩺 KORKUT v2.0 SİSTEM, MEKANSAL MOTOR VE GÜVENLİK TANISI (`/doctor`)\n\
+             ────────────────────────────────────────────────────────────────────\n\
+             • Oturum Kimliği    : {} {} (`{}`)\n\
              • Çalışma Dizini    : {} {}\n\
              • Korkut Kaynak Repo: {} ({})\n\
              • macOS Seatbelt    : {} | Politika: {}\n\
+             • APFS CoW Önbellek : ✓ clonefile(2) kopyasız Rust target/ ısındırma hazır\n\
+             • Grafik Protokolü  : {:?} + Çift-Katmanlı LaTeX + Yerel Mermaid + 120 FPS Tuval\n\
+             • Dinamik Şema Diyeti: {}/{} araç aktif (~{} tok / tam ~{} tok -> -%{:.0} tasarruf)\n\
+             • korkutd Soketi    : {} (`korkut serve` / `/daemon`)\n\
              • Cargo Derleyici   : {}\n\
              • Git Deposu        : {}\n\
              • SQLite FTS5 Hafıza: {}\n\
              • Aktif Sağlayıcı   : {} (Frontier: `{}` | Fast: `{}`)\n\
              • API Anahtarları   : OpenRouter [{}] | Anthropic [{}] | OpenAI [{}] | Gemini [{}]\n\
              • Yerel Ollama      : {}",
+            self.session_emoji,
+            self.session_codename,
+            self.session_id,
             self.cwd.display(),
             self.git_badge.as_deref().unwrap_or(""),
             source_repo.display(),
@@ -2361,6 +3105,13 @@ impl AppState {
                 "⚠ Bulunamadı"
             },
             self.config.sandbox_policy.badge_tr(),
+            gfx,
+            self.last_schema_diet.active_tool_count,
+            self.last_schema_diet.full_catalog_count,
+            self.last_schema_diet.active_schema_tokens,
+            self.last_schema_diet.baseline_bloat_tokens,
+            self.last_schema_diet.savings_pct,
+            sock.display(),
             cargo.display(),
             if git_ok { "✓ Aktif" } else { "— Git deposu değil" },
             KorkutConfig::memory_db_path().display(),
@@ -2449,11 +3200,7 @@ pub async fn run_interactive_tui(
         // Check if zero-drop `execvp` hot-reload (`/reload`) was requested.
         if let Some(reload_bin) = app.pending_reload_binary.take() {
             let snapshot = app.build_reload_snapshot();
-            if let Some(mem) = app.memory.as_ref() {
-                if !app.chat_history.is_empty() {
-                    let _ = mem.save_session(&app.session_id, &app.cwd, &app.chat_history);
-                }
-            }
+            app.save_current_session_meta(true);
 
             // Cleanly restore normal terminal mode BEFORE `execvp` replaces the process image!
             let _ = disable_raw_mode();

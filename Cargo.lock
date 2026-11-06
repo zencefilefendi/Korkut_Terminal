@@ -931,14 +931,18 @@ dependencies = [
 
 [[package]]
 name = "korkut"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
+ "anstyle-parse",
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "crossterm",
  "futures-util",
  "ignore",
+ "libc",
+ "parking_lot",
  "pulldown-cmark",
  "ratatui",
  "regex",
